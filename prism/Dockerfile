@@ -1,0 +1,27 @@
+FROM postgres:16-alpine AS database
+COPY --chmod=0555 db-init/001-create-app-role.sh /docker-entrypoint-initdb.d/001-create-app-role.sh
+
+FROM node:22-alpine AS build
+WORKDIR /srv
+COPY package.json package-lock.json ./
+RUN npm ci
+COPY tsconfig.json ./
+COPY src ./src
+RUN npm run build
+
+FROM build AS verify
+COPY migrations ./migrations
+COPY test ./test
+USER node
+CMD ["npm", "run", "test:integration"]
+
+FROM node:22-alpine AS runtime
+ENV NODE_ENV=production
+WORKDIR /srv
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev && npm cache clean --force
+COPY --from=build --chown=node:node /srv/dist ./dist
+COPY --chown=node:node migrations ./migrations
+USER node
+EXPOSE 3000
+CMD ["node", "dist/server.js"]

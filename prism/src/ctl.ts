@@ -1,0 +1,102 @@
+import { randomUUID } from 'node:crypto';
+import { readdir, readFile } from 'node:fs/promises';
+import { issueKey, scopes, uuid, type Identity, type Scope } from './auth.js';
+import { connect, transaction } from './db.js';
+
+const [command, first, second, third] = process.argv.slice(2);
+
+function id(value: string | undefined) {
+  if (!value || !uuid.test(value)) throw new Error('Expected a UUID.');
+  return value;
+}
+
+function name(value: string | undefined) {
+  const trimmed = value?.trim();
+  if (!trimmed || trimmed.length > 100) throw new Error('Expected a name of 1 to 100 characters.');
+  return trimmed;
+}
+
+async function run() {
+  const pool = connect();
+  try {
+    return await transaction(pool, async (client) => {
+      switch (command) {
+        case 'migrate': {
+          await client.query('SELECT pg_advisory_xact_lock(6147258, 0)');
+          await client.query('CREATE TABLE IF NOT EXISTS prism_migrations (version integer PRIMARY KEY)');
+          const directory = new URL('../migrations/', import.meta.url);
+          const files = (await readdir(directory)).filter((file) => /^\d{3}_.+\.sql$/.test(file)).sort();
+          const { rows } = await client.query<{ version: number }>('SELECT version FROM prism_migrations');
+          const applied = new Set(rows.map(({ version }) => version));
+          for (const file of files) {
+            const version = Number(file.slice(0, 3));
+            if (applied.has(version)) continue;
+            await client.query(await readFile(new URL(file, directory), 'utf8'));
+            await client.query('INSERT INTO prism_migrations VALUES ($1)', [version]);
+            applied.add(version);
+          }
+          return { version: Math.max(0, ...applied) };
+        }
+        case 'create-tenant': {
+          const tenant_id = randomUUID();
+          await client.query('INSERT INTO prism_tenants (id, name) VALUES ($1, $2)', [tenant_id, name(first)]);
+          return { tenant_id };
+        }
+        case 'create-principal': {
+          if (third !== 'user' && third !== 'service_account') throw new Error('Choose user or service_account.');
+          const tenant_id = id(first);
+          const principal_id = randomUUID();
+          await client.query(`
+            INSERT INTO prism_principals (tenant_id, id, name, kind) VALUES ($1, $2, $3, $4)
+          `, [tenant_id, principal_id, name(second), third]);
+          return { tenant_id, principal_id };
+        }
+        case 'issue-key': {
+          const permissions = third?.split(',') ?? [];
+          if (!permissions.length || !permissions.every((scope): scope is Scope => scopes.includes(scope as Scope))) {
+            throw new Error(`Choose comma-separated scopes from ${scopes.join(', ')}.`);
+          }
+          return issueKey(client, { tenant_id: id(first), principal_id: id(second) }, [...new Set(permissions)]);
+        }
+        case 'rotate-key': {
+          const keyId = id(first);
+          const { rows: [key] } = await client.query<Identity & { scopes: Scope[] }>(`
+            SELECT tenant_id, principal_id, scopes FROM prism_api_keys
+            WHERE id = $1 AND revoked_at IS NULL FOR UPDATE
+          `, [keyId]);
+          if (!key) throw new Error('Active key not found.');
+          return issueKey(client, key, key.scopes, keyId);
+        }
+        case 'revoke-key': {
+          const keyId = id(first);
+          const { rowCount } = await client.query(`
+            UPDATE prism_api_keys SET revoked_at = clock_timestamp() WHERE id = $1 AND revoked_at IS NULL
+          `, [keyId]);
+          if (rowCount) {
+            await client.query("INSERT INTO prism_key_events (key_id, action) VALUES ($1, 'revoked')", [keyId]);
+          }
+          return { key_id: keyId, revoked: Boolean(rowCount) };
+        }
+        default:
+          throw new Error('Choose migrate, create-tenant, create-principal, issue-key, rotate-key, or revoke-key.');
+      }
+    });
+  } finally {
+    await pool.end();
+  }
+}
+
+if (!command || command === '--help' || command === '-h') {
+  console.log(`Prism operator commands
+  migrate
+  create-tenant <name>
+  create-principal <tenant-id> <name> <user|service_account>
+  issue-key <tenant-id> <principal-id> <comma-separated scopes>
+  rotate-key <key-id>
+  revoke-key <key-id>`);
+} else {
+  run().then((result) => console.log(JSON.stringify(result))).catch((error: unknown) => {
+    console.error(error instanceof Error ? error.message : 'Prism command failed.');
+    process.exitCode = 1;
+  });
+}

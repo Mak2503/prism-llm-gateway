@@ -25,6 +25,8 @@ Deliver a working capstone demo with a generation API and a web dashboard for th
 
 **Exit gate.** With tenant capacity still available, one user exhausting their limit leaves another user's allowance available. Multiple keys, replicas, reconnects, and parallel requests preserve the documented limits, and revoked credentials lose access to protected results.
 
+The local gateway now exercises scoped API keys, overlapping rotation and revocation, shared PostgreSQL admission, and per-principal usage with one deterministic model. Docker Compose runs PostgreSQL, applies migrations with a dedicated database role, and starts the API and fixture worker as separate services. The integration test covers duplicate submissions across replicas, quota isolation, revocation, cancellation, and settlement. Hosted operator sign-in with MFA and edge limits still need implementation. Live provider usage and reconnect coverage depend on M2 and M4. [Local setup and verification](prism/README.md)
+
 ## M2 Model registry, routing, and provider adapters
 
 - [ ] Implement an adapter interface for capabilities, request translation, normal and streaming responses, cancellation where supported, usage, and error classification. Validate user inputs and sanitize provider errors. Implement OpenRouter-backed adapters and exercise multiple configured model choices. Track the shared OpenRouter dependency in health and fallback decisions.

@@ -1,0 +1,61 @@
+# Prism local gateway
+
+The local stack uses Docker Compose to run PostgreSQL, apply migrations, and start the API and fixture worker as separate services. It uses the same structure as `wallet-ledger`, with a persistent database volume, separate migration and runtime roles, and credentials mounted as secrets. Run the commands below from `prism/`.
+
+Use [.env.example](.env.example) as the template for database URLs and secret file paths. `DATABASE_URL` connects the API and worker as `prism_app`, and `PRISM_MIGRATION_DATABASE_URL` connects migrations and the operator CLI as `prism_admin`. Compose provides defaults for the local database. Exported values take precedence over `.env`.
+
+If you already use `PRISM_DATA_KEY`, put that same value in `secrets/prism_data_key` before starting Compose. The API and worker need the same key across restarts and replicas to decrypt queued requests and verify idempotency fingerprints.
+
+```sh
+(
+  umask 077
+  mkdir -p secrets
+  chmod 0700 secrets
+  for secret in postgres_password app_db_password prism_data_key; do
+    if [ ! -s "secrets/$secret" ]; then
+      openssl rand -hex 32 > "secrets/$secret"
+    fi
+    chmod 0444 "secrets/$secret"
+  done
+)
+docker compose up --build --wait
+```
+
+The private `secrets/` directory protects the files on the host. Compose mounts the Prism data key only in the API and worker. When running Prism outside Compose, you can provide `PRISM_DATA_KEY` directly or set `PRISM_DATA_KEY_FILE` to a key file. The file takes precedence when both variables are set.
+
+The API defaults to `127.0.0.1:3000` and PostgreSQL to `127.0.0.1:5434` for host access. Containers reach PostgreSQL at `db:5432`. Use `docker compose ps` to check the stack and `docker compose down` to stop it while preserving the database volume.
+
+## Issue a key and run a generation
+
+Create a tenant and a user with the operator CLI. Copy the IDs from each command’s response. Use `service_account` in place of `user` to provision an automation principal.
+
+```sh
+docker compose run --rm migrate node dist/ctl.js create-tenant 'Local demo'
+docker compose run --rm migrate node dist/ctl.js create-principal '<tenant UUID>' 'Evaluator' user
+docker compose run --rm migrate node dist/ctl.js issue-key '<tenant UUID>' '<principal UUID>' generate,read,cancel,usage
+```
+
+Save the returned `api_key` at issuance. Use `rotate-key '<key UUID>'` through the same CLI to issue a replacement with the same scopes, then `revoke-key '<old key UUID>'` to revoke the old key. An accepted operation can finish after revocation. Recovery requires a valid key for its owner.
+
+Set `PRISM_API_KEY` to the value issued above and submit a request.
+
+```sh
+PRISM_REQUEST_KEY="$(docker compose exec -T api node -p 'crypto.randomUUID()')"
+curl -i http://127.0.0.1:3000/v1/generations \
+  -H "Authorization: Bearer $PRISM_API_KEY" \
+  -H "Idempotency-Key: $PRISM_REQUEST_KEY" \
+  -H 'Content-Type: application/json' \
+  --data '{"messages":[{"role":"user","content":"A synthetic prompt"}]}'
+```
+
+Use the returned `Location` to poll status, append `/result` to retrieve the outcome, or send `POST` to `/cancel` on that operation path. `GET /v1/usage` returns the signed-in principal’s UTC-day totals and active token reservations. Repeat the original payload and idempotency key to recover the same operation. The fixture uses UTF-8 byte counts and message overhead as a conservative token estimate. It returns fixed text without sending the prompt to a provider.
+
+The local cohort allows five accepted generations per principal per UTC day and one active generation per principal. Credentials for the same principal share limits. Status and result polling, cancellation, and usage reads have independent allowances. The gateway uses PostgreSQL row locks to coordinate fixture work across local replicas. Hosted operator sign-in, production edge limits, provider routing and settlement, SSE, and the web dashboard are tracked in [the milestone plan](../milestone.md).
+
+## Verify
+
+```sh
+docker compose --profile verify run --rm --build verify
+```
+
+The integration test creates and removes an isolated schema. It runs the CLI with the migration role and two HTTP gateway instances with the runtime role against the same PostgreSQL container. It checks ownership, admission, idempotency, key revocation, retries, usage reconciliation, and database role restrictions.
