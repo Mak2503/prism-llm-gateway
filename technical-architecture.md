@@ -1,15 +1,17 @@
 # Prism Technical Architecture
 
-Prism is a capstone demo for a small, invited evaluation cohort. It exposes one versioned API for text generation. It selects an eligible model using the prompt, requested capabilities, and tenant routing policy, then normalizes the response. The initial adapters use OpenRouter for generation. The semantic cache reuses model selections, and every new accepted operation still runs inference. Native provider integrations, semantic response caching, and adaptive routing remain future enhancements. [M0 scope and architecture](milestone.md#m0-scope-and-architecture) · [Prism One Page Doc](../Prism%20-%20One%20Page%20Doc.pdf)
+Prism is a capstone demo for a small, invited evaluation cohort. It exposes one versioned API for text generation and a web dashboard for usage, limits, and operational visibility. It selects an eligible model using the prompt, requested capabilities, and tenant routing policy, then normalizes the response. The initial adapters use OpenRouter for generation. The semantic cache reuses model selections, and every new accepted operation still runs inference. Native provider integrations, semantic response caching, and adaptive routing remain future enhancements. [M0 scope and architecture](milestone.md#m0-scope-and-architecture) · [Prism One Page Doc](../Prism%20-%20One%20Page%20Doc.pdf)
 
 ## Architecture and capstone decisions
 
 ```mermaid
 flowchart LR
     Client[Client or SDK] --> API[Cloudflare Worker API and SSE]
-    Admin[Tenant administrator] --> Auth[Supabase Auth and GitHub OAuth]
-    Auth --> API
-    API --> Hyperdrive[Cloudflare Hyperdrive]
+    User[Invited user or tenant administrator] --> UI[Prism web dashboard]
+    UI --> Auth[Supabase Auth and GitHub OAuth]
+    UI --> Reads[Dashboard read API]
+    Reads --> Hyperdrive[Cloudflare Hyperdrive]
+    API --> Hyperdrive
     API --> Queue[Cloudflare Queues]
     Queue --> Worker[Generation consumer]
     Queue --> DLQ[Dead-letter queue]
@@ -47,7 +49,7 @@ Use Vitest and local PostgreSQL with pgvector for contract and integration tests
 
 ## V1 generation contract
 
-Use `Authorization: Bearer <Prism API key>` for every endpoint. The verified key supplies tenant, stable principal, and permissions. Generation, reading results and replay, and cancellation have distinct permissions. Status, result, and stream requests use the same ownership check. A valid key receives `404` for a nonexistent operation or an operation outside its scope. Revoking a key blocks new access once revocation commits. Open streams revalidate within a configured bound and close when access is lost. Invited tenant administrators use Supabase Auth with GitHub OAuth and MFA to manage keys.
+Use `Authorization: Bearer <Prism API key>` for every generation API endpoint. The verified key supplies tenant, stable principal, and permissions. Generation, reading results and replay, and cancellation have distinct permissions. Status, result, and stream requests use the same ownership check. A valid key receives `404` for a nonexistent operation or an operation outside its scope. Revoking a key blocks new access once revocation commits. Open streams revalidate within a configured bound and close when access is lost. Invited tenant administrators use Supabase Auth with GitHub OAuth and MFA to manage keys.
 
 | Endpoint | Behavior |
 | --- | --- |
@@ -99,6 +101,7 @@ All durable entities live in PostgreSQL. Protected request and result data is en
 | Operation `operation_id` and claim `tenant_id, principal_id, API operation, key` | Submitting principal owns the operation. PostgreSQL stores the fingerprint, resolved options, snapshot, state, deadline, and exact outcome. | Authoritative state and unique key claim. Keep active state through execution and reconciliation. Purge content on the result schedule or earlier under policy. Keep status metadata and the deduplication claim through the claim window, reducing them to an owner-scoped tombstone on policy deletion. |
 | Attempt `operation_id, attempt_number` | Operation owner. The worker records the route, fenced lease, attempt intent, and provider request ID if available. | Keep through execution, settlement, and billing dispute retention. Require fenced state updates and deduplicated final writes. |
 | Usage reservation and ledger `reservation_id`, `attempt_id` | Tenant budgets and principal quotas. PostgreSQL links reservations and debits to the owning operation and attempt. | Admit against authoritative counters. Hold reservations through settlement and reconciliation. Retain settled metadata under billing and audit policy. |
+| Admission rejection `request_id` | Tenant and principal own authenticated rejection metadata. Record timestamp, limit scope, reason, and retry time when known, including rejections before operation creation. | Retain bounded metadata through the demo's audit window and apply tenant deletion rules. Recording a rejection grants no admission or usage reservation. |
 | Stream event `operation_id, sequence` | Operation owner. PostgreSQL stores approved deltas and the terminal summary. | Ordered, committed before delivery, bounded by age and size, and tied to operation ownership. Purge on replay expiry or policy deletion. |
 | Outbox entry `outbox_id` | Prism owns dispatch metadata linked to an operation. | Commit with operation acceptance. Retain through delivery or recovery, and deduplicate delivery through operation and attempt state. |
 | Routing cache entry `cache_entry_id` | Tenant or narrower permitted scope. pgvector stores eligible embeddings and versioned decisions without prompt text. | Expire by TTL, scope deletion, or version invalidation. Treat hits as advisory and revalidate policy, capability, residency, context, price, and health. |
@@ -128,6 +131,20 @@ stateDiagram-v2
 ```
 
 Terminal states are immutable. Reconciliation can update the usage ledger and recover missing dispatch or publication work. A recovered worker checks the prior attempt for recorded output and upstream acceptance before taking any further action. When the authority is unavailable, affected state changes and reads pause. After an isolated restore, reapply deletions and reconcile outbox entries and reservations before reopening admissions. [M6 recovery](milestone.md#m6-scale-consistency-and-failure-recovery)
+
+## Prism dashboard
+
+Serve the dashboard at `/dashboard` in the local and hosted demo. The browser calls same-origin, read-only routes under `/dashboard/api`. Invited users sign in through Supabase Auth with GitHub OAuth. The server verifies the session and current membership, derives the tenant and principal, and requires MFA for tenant administrator views. Users see their own operations, usage, and applicable limits. Administrators can inspect totals and filter by principal within their tenant. Shared provider or global constraints appear as availability and retry guidance when relevant. The browser authenticates with its user session and needs no Prism generation API key. [M7 dashboard milestone](milestone.md#m7-capacity-targets-observability-and-operations)
+
+| View and read route | Data and source |
+| --- | --- |
+| Usage · `GET /dashboard/api/usage` | Show accepted operations, outcomes, input and output tokens, and spend over a selected date range. Filter by model and provider where attributed. Count accepted operations once by operation ID. Aggregate tokens and costs from the latest effective ledger entries across billable attempts, including retries and fallbacks. Show generation, routing, and moderation costs when available, with currency and estimated, unknown, or pending usage clearly marked. |
+| Rate limits and budgets · `GET /dashboard/api/limits` | Read the same policy and counters used by admission. Show request rate and burst, active generations versus concurrency cap, and token and spend budgets. Include the configured limit, consumed amount, outstanding reservations where applicable, headroom, unit, window, and next reset or retry time when calculable. Show recent scoped `429` reasons from admission telemetry, including rejections that created no operation. |
+| Recent operations · `GET /dashboard/api/operations` and `GET /dashboard/api/operations/{operation_id}` | List retained operation IDs, timestamps, status, selected model and provider, routing cache outcome, latency, retries or fallbacks, usage, and sanitized error codes where recorded. Read operation, attempt, and ledger metadata under the same ownership rules as the generation API. |
+| Models, routing, and health · `GET /dashboard/api/health` | Show eligible models with capabilities, context and output limits, published registry pricing, and availability. Use scoped telemetry for cache hit rate, routing latency, time to first streamed content, success and fallback rates, and provider versus gateway failures. Give tenant administrators queue and reconnect indicators for their tenant and the capstone's cost and routing accuracy benchmark results with the fixture version and run date. Show the shared OpenRouter dependency in service health. |
+| Tenant configuration · `GET /dashboard/api/configuration` | Show tenant administrators the active routing policy version and enabled models, and API key metadata such as owner, scopes, expiry, and revocation status. Read across the signed-in administrator’s tenant using the existing policy and key records. |
+
+Query PostgreSQL through the existing application data path. Use bounded date ranges, pagination for recent activity, and bounded refresh intervals. Count dashboard reads in the capstone capacity test and give them their own rate limit. Include a last-updated timestamp, keep current limits tied to the authoritative writer, and label stale health samples and pending ledger corrections. Show distinct empty and unavailable states. When the database is unreachable, return `503` for affected reads and mark quota and usage data unavailable. Dashboard responses omit prompts, outputs, embeddings, key secrets, and raw provider errors. Apply the source records’ retention and deletion policies to dashboard data and prevent shared caching of personalized responses.
 
 ## M0 evaluation and approval
 

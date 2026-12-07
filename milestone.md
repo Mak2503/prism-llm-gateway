@@ -4,7 +4,7 @@ Prism is a unified API gateway for large language models. It selects a model bas
 
 Native provider integrations, semantic response caching, and adaptive routing based on observed model performance remain future enhancements. Short-lived storage of an operation’s exact result and stream events supports its retries and reconnects. Prism executes each new logical generation even when its routing decision comes from the semantic cache.
 
-Deliver a working capstone demo using synthetic prompts and a small, invited evaluation cohort. Build authentication and routing alongside request durability, then use the durable operation contract for streaming. Verify each milestone against the capstone workload. Keep scale-out options in the architecture for a future deployment.
+Deliver a working capstone demo with a generation API and a web dashboard for the invited evaluation cohort. Use synthetic prompts. Build authentication and routing alongside request durability, then use the durable operation contract for streaming. Verify each milestone against the capstone workload. Keep scale-out options in the architecture for a future deployment.
 
 ## M0 Scope and architecture
 
@@ -96,9 +96,11 @@ Use one writable PostgreSQL database. It owns idempotency, authorization, execut
 | Recovery | For a hosted demo, target recovery within four hours from the latest daily encrypted export, with up to 24 hours of data loss if exports ran as scheduled. Preserve acknowledged operations across transient gateway, worker, and queue interruptions while PostgreSQL remains intact. |
 
 - [ ] Record structured logs with request, operation, and attempt IDs. Track queue age, quota rejections, reconnects, token usage, spend, and the five brief metrics. Distinguish gateway failures from provider failures.
+- [ ] Build the read-only Prism dashboard for invited users and tenant administrators. Show request, token, and spend trends, quota usage and reset times, recent operations and their outcomes, available models and provider health, and routing performance. Let users filter usage by date range and model and inspect an operation’s retries, fallbacks, and usage. Give users their own data and administrators authorized tenant totals, per-principal breakdowns, and summaries of routing policy and API key status. [Dashboard architecture](technical-architecture.md#prism-dashboard)
+- [ ] Connect the dashboard to the usage ledger, admission counters, and operation metadata. Show remaining headroom, active reservations, and recent limit rejections with retry guidance when available. Label estimated or pending usage and show when data was refreshed. Handle empty, stale, and unavailable data. Keep prompts, model output, and secrets out of dashboard responses.
 - [ ] Document repeatable setup, deploy, reset, and restore steps for the demo. Keep credentials in managed secrets and document how to disable live inference if budget or provider limits are reached.
 
-**Exit gate.** Report throughput, latency, stream count, quota behavior, and resource usage for the capstone workload. Demonstrate the budget controls and record which resource had the least headroom. [Future scaling path](technical-architecture.md#future-scaling-path)
+**Exit gate.** Report throughput, latency, stream count, quota behavior, and resource usage for the capstone workload. Demonstrate budget controls, record which resource had the least headroom, and verify that the dashboard agrees with the ledger and the active limits before and after quota exhaustion and usage reconciliation. Verify principal and tenant isolation. [Dashboard architecture](technical-architecture.md#prism-dashboard) · [Future scaling path](technical-architecture.md#future-scaling-path)
 
 ## M8 Verification and capstone demo
 
@@ -106,10 +108,10 @@ Use one writable PostgreSQL database. It owns idempotency, authorization, execut
 | --- | --- |
 | Unit | Request validation, capability filtering, cache thresholds and invalidation, routing policy, canonical fingerprints, idempotency transitions, rate-limit refill and reservations, retry deadlines and jitter, cancellation races, stream parsing, and error mapping. |
 | Integration and contract | Exercise the selected database, queue, limiter, and vector store in the demo environment or its local equivalent. Check atomic claims and outbox replay, API and adapter contracts, policy changes, duplicate delivery, quota races, stream resume and replay, and migration compatibility. For a live demo, exercise controlled OpenRouter smoke calls under a fixed budget. |
-| End to end | Issue and rotate credentials, exercise the full routing path with cache misses and hits, verify complete and streamed responses, then disconnect, restart the client, retry, resume, and cancel as a real client would. Check per-user isolation, moderation and provider fallback behavior, usage reconciliation, and documented API errors. |
-| Load and performance | With deterministic fixtures, run ten simultaneous streams, mix polling and reconnects, and exceed a configured admission limit to verify controlled rejection. Record throughput, tail latency, and resource usage. |
+| End to end | Issue and rotate credentials, exercise the full routing path with cache misses and hits, verify complete and streamed responses, then disconnect, restart the client, retry, resume, and cancel as a real client would. Check per-user isolation, moderation and provider fallback behavior, usage reconciliation, and documented API errors. Sign in to the dashboard as a user and as a tenant administrator. Check that an idempotent replay appears as one operation, billable attempts are reflected in usage, and a `429` appears with its reason and reset time when known. |
+| Load and performance | With deterministic fixtures, run ten simultaneous streams, mix API polling, reconnects, and dashboard refreshes, and exceed a configured admission limit to verify controlled rejection. Record throughput, tail latency, and resource usage. |
 | Resilience and recovery | Interrupt the gateway, worker, queue, or database, then exercise cache and classifier outages and provider timeouts before and after output. Verify recovery of retained operations, no duplicate dispatch from client replay, and accurate usage reconciliation. Time an isolated backup restore. |
-| Security and privacy | Exercise authorization, credential revocation, tenant isolation in lookup and replay, prompt injection with synthetic fixtures, data redaction, oversized inputs, and retention and deletion. Verify provider allowlists and role-based access to operator tools. |
+| Security and privacy | Exercise authorization, credential revocation, tenant isolation in lookup and replay, prompt injection with synthetic fixtures, data redaction, oversized inputs, and retention and deletion. Verify provider allowlists and role-based access to operator tools. Verify dashboard filters, totals, and operation details enforce user and tenant boundaries and omit protected content. |
 
 ### Edge cases with explicit outcomes
 
@@ -131,3 +133,4 @@ Use one writable PostgreSQL database. It owns idempotency, authorization, execut
 - [ ] Run unit, contract, integration, and critical end-to-end tests in CI. Keep repeatable demo, load, recovery, and security results with the capstone submission.
 - [ ] For a hosted demo with live inference, confirm OpenRouter model access, quotas, and the spend ceiling on the dedicated key before enabling it. Keep deterministic fixtures available for the demo.
 - [ ] Rehearse complete and streamed generations, routing cache hits and misses, retries, cancellation, quota enforcement, and a recoverable worker interruption with the invited cohort or locally.
+- [ ] Walk through the dashboard with deterministic fixtures. Show a generation in recent activity, a quota rejection with the affected limit and next retry time when known, and a usage estimate updated by reconciliation.
