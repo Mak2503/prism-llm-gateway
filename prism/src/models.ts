@@ -1,0 +1,21 @@
+export const fixture = {
+  model: 'prism-fixture',
+  provider: 'fixture',
+  contextTokens: 16_384,
+  capabilities: ['text'],
+  supportsTemperature: false,
+};
+
+const openRouterModels = ['google/gemini-2.5-flash-lite', 'openai/gpt-4.1-mini'].map((model) => ({
+  model,
+  provider: 'openrouter',
+  contextTokens: 16_384, // Prism's local demo limit applies to both upstream models.
+  capabilities: ['text'],
+  supportsTemperature: true,
+}));
+
+export function selectModel(requested: string | undefined, live: boolean) {
+  if (requested === fixture.model) return fixture;
+  if (!requested) return live ? openRouterModels[0] : fixture;
+  return live ? openRouterModels.find(({ model }) => model === requested) : undefined;
+}

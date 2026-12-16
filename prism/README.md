@@ -52,6 +52,19 @@ Use the returned `Location` to poll status, append `/result` to retrieve the out
 
 The local cohort allows five accepted generations per principal per UTC day and one active generation per principal. Credentials for the same principal share limits. Status and result polling, cancellation, and usage reads have independent allowances. The gateway uses PostgreSQL row locks to coordinate fixture work across local replicas. Hosted operator sign-in, production edge limits, provider routing and settlement, SSE, and the web dashboard are tracked in [the milestone plan](../milestone.md).
 
+## Use OpenRouter locally
+
+Save a spend-limited OpenRouter key in `secrets/openrouter_api_key` with mode `0600`. The live Compose configuration mounts the key in the worker. API clients continue to authenticate with their Prism keys. Use synthetic prompts for the live demo.
+
+```sh
+PRISM_WORKER_UID="$(id -u)" PRISM_WORKER_GID="$(id -g)" \
+  docker compose -f compose.yaml -f compose.openrouter.yaml up --build --wait
+```
+
+In this configuration, `POST /v1/generations` uses `google/gemini-2.5-flash-lite` by default. Set `model` in the JSON body to `openai/gpt-4.1-mini` to select that model or to `prism-fixture` for the fixed local response. Poll the same `/result` URL for the answer and usage. An attempt with an uncertain outcome settles with estimated usage. Canceling a live job after dispatch stops local delivery and records estimated usage for the in-flight request.
+
+To return to fixture-only mode, run `docker compose up --wait` with the base configuration.
+
 ## Verify
 
 ```sh

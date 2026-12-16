@@ -2,13 +2,7 @@ import { createCipheriv, createDecipheriv, createHmac, randomBytes } from 'node:
 import { readFileSync } from 'node:fs';
 import type { Identity } from './auth.js';
 import { ApiError } from './errors.js';
-
-export const fixture = {
-  model: 'prism-fixture',
-  provider: 'fixture',
-  contextTokens: 16_384,
-  capabilities: ['text'],
-};
+import { selectModel } from './models.js';
 
 type Message = { role: 'system' | 'user' | 'assistant'; content: string };
 type Generation = {
@@ -18,6 +12,8 @@ type Generation = {
   max_output_tokens?: number;
   temperature?: number;
 };
+
+export type PreparedGeneration = Generation & { model: string; max_output_tokens: number };
 
 function invalid(message: string): never {
   throw new ApiError(400, 'invalid_request', message);
@@ -61,22 +57,24 @@ export function validateGeneration(input: unknown): Generation {
   return { messages: normalized, model, required_capabilities: required_capabilities?.slice().sort(), max_output_tokens, temperature };
 }
 
-export function prepareGeneration(generation: Generation) {
-  if (generation.model && generation.model !== fixture.model) {
+export function prepareGeneration(generation: Generation, live: boolean) {
+  const route = selectModel(generation.model, live);
+  if (!route) {
     throw new ApiError(422, 'unknown_model', 'The requested model is unavailable.');
   }
-  if (generation.temperature !== undefined || generation.required_capabilities?.some(
-    (capability) => !fixture.capabilities.includes(capability),
+  if ((generation.temperature !== undefined && !route.supportsTemperature) || generation.required_capabilities?.some(
+    (capability) => !route.capabilities.includes(capability),
   )) {
     throw new ApiError(422, 'unsupported_capability', 'The requested capability is unavailable.');
   }
 
   const maxOutput = generation.max_output_tokens ?? 512;
   const inputTokens = generation.messages.reduce((total, message) => total + Buffer.byteLength(message.content) + 8, 4);
-  if (inputTokens + maxOutput > fixture.contextTokens) {
-    throw new ApiError(422, 'context_limit', 'The request exceeds the fixture context limit.');
+  if (inputTokens + maxOutput > route.contextTokens) {
+    throw new ApiError(422, 'context_limit', 'The request exceeds the model context limit.');
   }
-  return { inputTokens, reservedTokens: inputTokens + maxOutput, snapshot: { ...generation, model: fixture.model, max_output_tokens: maxOutput } };
+  const snapshot = { ...generation, model: route.model, max_output_tokens: maxOutput };
+  return { route, inputTokens, reservedTokens: inputTokens + maxOutput, snapshot };
 }
 
 export function requestProtection() {
@@ -93,14 +91,14 @@ export function requestProtection() {
       return createHmac('sha256', fingerprintKey)
         .update(JSON.stringify([owner.tenant_id, owner.principal_id, generation])).digest();
     },
-    encrypt(operationId: string, snapshot: Generation) {
+    encrypt(operationId: string, snapshot: PreparedGeneration) {
       const nonce = randomBytes(12);
       const cipher = createCipheriv('aes-256-gcm', key, nonce);
       cipher.setAAD(Buffer.from(operationId));
       const encrypted = Buffer.concat([cipher.update(JSON.stringify(snapshot), 'utf8'), cipher.final()]);
       return Buffer.concat([nonce, cipher.getAuthTag(), encrypted]);
     },
-    decrypt(operationId: string, snapshot: Buffer): Generation {
+    decrypt(operationId: string, snapshot: Buffer): PreparedGeneration {
       const decipher = createDecipheriv('aes-256-gcm', key, snapshot.subarray(0, 12));
       decipher.setAAD(Buffer.from(operationId));
       decipher.setAuthTag(snapshot.subarray(12, 28));

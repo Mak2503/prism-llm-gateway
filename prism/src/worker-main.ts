@@ -1,10 +1,12 @@
 import { connect } from './db.js';
 import { requestProtection } from './generation.js';
+import { configuredOpenRouterAdapter } from './openrouter.js';
 import { startWorker } from './worker.js';
 
 const protection = requestProtection();
+const openRouter = configuredOpenRouterAdapter();
 const pool = connect();
-const stopWorker = startWorker(pool, protection);
+const stopWorker = startWorker(pool, protection, openRouter);
 let stopping = false;
 
 async function shutdown() {

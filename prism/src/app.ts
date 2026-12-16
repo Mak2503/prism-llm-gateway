@@ -8,14 +8,14 @@ import { ApiError } from './errors.js';
 import { type requestProtection, validateGeneration } from './generation.js';
 import { cancel, describe, findOperation, readResult, readUsage, submit } from './operations.js';
 
-export function createApp(pool?: Pool, protection?: ReturnType<typeof requestProtection>) {
+export function createApp(pool?: Pool, protection?: ReturnType<typeof requestProtection>, live = false) {
   const app = express();
   app.disable('x-powered-by');
   app.get('/health', (_request, response) => response.json({ status: 'ok' }));
   app.get('/ready', async (_request, response) => {
     if (pool && protection) {
       try {
-        await pool.query('SELECT 1 FROM prism_operations LIMIT 0');
+        await pool.query('SELECT provider_started_at FROM prism_operations LIMIT 0');
         response.json({ status: 'ready' });
         return;
       } catch {
@@ -45,7 +45,7 @@ export function createApp(pool?: Pool, protection?: ReturnType<typeof requestPro
         const owner = await authenticate(client, request.get('authorization'), 'generate');
         const key = request.get('idempotency-key');
         if (!key || !uuidV4.test(key)) throw new ApiError(400, 'invalid_request', 'A UUIDv4 Idempotency-Key is required.');
-        return submit(client, owner, key.toLowerCase(), validateGeneration(request.body), protection);
+        return submit(client, owner, key.toLowerCase(), validateGeneration(request.body), protection, live);
       });
       const body = describe(operation);
       if (!operation.terminal_at) response.set({ Location: body.links.self, 'Retry-After': '1' });

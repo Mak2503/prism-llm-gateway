@@ -1,6 +1,7 @@
 import { createApp } from './app.js';
 import { connect } from './db.js';
 import { requestProtection } from './generation.js';
+import { configuredOpenRouterAdapter } from './openrouter.js';
 import { startWorker } from './worker.js';
 
 const host = process.env.HOST ?? '127.0.0.1';
@@ -12,7 +13,11 @@ if (!Number.isInteger(port) || port < 1 || port > 65_535) {
 
 const protection = process.env.DATABASE_URL ? requestProtection() : undefined;
 const pool = protection ? connect() : undefined;
-const app = createApp(pool, protection);
+const live = process.env.PRISM_OPENROUTER_ENABLED === '1';
+const inlineWorker = process.env.PRISM_INLINE_WORKER !== '0';
+const openRouter = pool && live && inlineWorker ? configuredOpenRouterAdapter() : undefined;
+if (pool && live && inlineWorker && !openRouter) throw new Error('Set OPENROUTER_API_KEY_FILE for the inline worker.');
+const app = createApp(pool, protection, live);
 let stopWorker: ReturnType<typeof startWorker> | undefined;
 let stopping = false;
 
@@ -25,8 +30,8 @@ const server = app.listen(port, host, (error) => {
   }
 
   console.log(`Prism is listening on ${host}:${port}`);
-  if (!stopping && pool && protection && process.env.PRISM_INLINE_WORKER !== '0') {
-    stopWorker = startWorker(pool, protection);
+  if (!stopping && pool && protection && inlineWorker) {
+    stopWorker = startWorker(pool, protection, openRouter);
   }
 });
 

@@ -1,7 +1,6 @@
 import type { PoolClient } from 'pg';
 import type { Identity } from './auth.js';
 import { ApiError } from './errors.js';
-import { fixture } from './generation.js';
 
 const scopes = [
   { name: 'principal', minute: 5, burst: 2, daily: 5, concurrency: 1, tokens: 50_000 },
@@ -16,7 +15,9 @@ export async function lockAdmission(client: PoolClient) {
   await client.query('SELECT pg_advisory_xact_lock(6147258, 1)');
 }
 
-export async function checkAdmission(client: PoolClient, identity: Identity, requestedTokens: number, now: Date) {
+export async function checkAdmission(
+  client: PoolClient, identity: Identity, requestedTokens: number, now: Date, route: { model: string; provider: string },
+) {
   const { rows } = await client.query<{
     scope: string; minute: number; burst: number; daily: number; concurrency: number; tokens: number;
     minute_reset: Date | null; burst_reset: Date | null;
@@ -44,7 +45,7 @@ export async function checkAdmission(client: PoolClient, identity: Identity, req
       WHEN 'global' THEN true END
     LEFT JOIN prism_usage u ON u.operation_id = o.id
     GROUP BY scope
-  `, [now, scopes.map(({ name }) => name), identity.tenant_id, identity.principal_id, fixture.model, fixture.provider]);
+  `, [now, scopes.map(({ name }) => name), identity.tenant_id, identity.principal_id, route.model, route.provider]);
 
   const nextDay = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1);
   for (const limit of scopes) {

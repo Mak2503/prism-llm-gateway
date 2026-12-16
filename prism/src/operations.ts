@@ -4,7 +4,9 @@ import { checkAdmission, lockAdmission } from './admission.js';
 import type { Identity } from './auth.js';
 import { transaction } from './db.js';
 import { ApiError } from './errors.js';
-import { fixture, prepareGeneration, type requestProtection, type validateGeneration } from './generation.js';
+import { prepareGeneration, type requestProtection, type validateGeneration } from './generation.js';
+import { fixture } from './models.js';
+import type { GenerationAdapter } from './openrouter.js';
 
 type Protection = ReturnType<typeof requestProtection>;
 type Operation = {
@@ -15,7 +17,9 @@ type Operation = {
   deadline_at: Date;
   dedup_expires_at: Date;
   terminal_at: Date | null;
+  provider_started_at: Date | null;
   input_tokens: number;
+  reserved_tokens: number;
 };
 
 type Usage = { input_tokens: number; output_tokens: number; estimated: boolean };
@@ -43,6 +47,7 @@ export function describe(operation: Operation) {
 
 export async function submit(
   client: PoolClient, identity: Identity, key: string, generation: ReturnType<typeof validateGeneration>, protection: Protection,
+  live: boolean,
 ) {
   await lockAdmission(client);
   const { rows: [{ now }] } = await client.query<{ now: Date }>('SELECT clock_timestamp() AS now');
@@ -60,8 +65,8 @@ export async function submit(
     return previous;
   }
 
-  const request = prepareGeneration(generation);
-  await checkAdmission(client, identity, request.reservedTokens, now);
+  const request = prepareGeneration(generation, live);
+  await checkAdmission(client, identity, request.reservedTokens, now, request.route);
   if (previous) {
     await client.query('DELETE FROM prism_idempotency_claims WHERE operation_id = $1', [previous.id]);
   }
@@ -71,7 +76,7 @@ export async function submit(
       id, tenant_id, principal_id, model, provider,
       reserved_tokens, input_tokens, accepted_at, deadline_at, dedup_expires_at, status
     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'accepted') RETURNING *
-  `, [id, identity.tenant_id, identity.principal_id, fixture.model, fixture.provider,
+  `, [id, identity.tenant_id, identity.principal_id, request.route.model, request.route.provider,
     request.reservedTokens, request.inputTokens, now, new Date(now.getTime() + 60_000), new Date(now.getTime() + 7 * 24 * hour)]);
   await client.query(`
     INSERT INTO prism_idempotency_claims (tenant_id, principal_id, idempotency_key, operation_id, fingerprint)
@@ -112,7 +117,7 @@ export async function readResult(client: PoolClient, operation: Operation) {
     content,
     finish_reason,
     usage,
-    error: error_code ? { code: error_code, message: 'The fixture generation could not complete.', retryable: false } : null,
+    error: error_code ? { code: error_code, message: 'The generation could not complete.', retryable: false } : null,
   };
 }
 
@@ -130,26 +135,52 @@ async function finish(client: PoolClient, operation: Operation, status: 'succeed
 
 const noUsage = { input_tokens: 0, output_tokens: 0, estimated: false };
 
-export async function cancel(client: PoolClient, operation: Operation) {
-  if (operation.terminal_at) return operation;
-  return finish(client, operation, 'canceled', { ...noUsage, error_code: null, content: '', finish_reason: 'canceled' });
+function reservedUsage(operation: Operation): Usage {
+  return {
+    input_tokens: operation.input_tokens,
+    output_tokens: operation.reserved_tokens - operation.input_tokens,
+    estimated: true,
+  };
 }
 
-export async function processNext(pool: Pool, protection: Protection) {
-  return transaction(pool, async (client) => {
+function failure(error_code: string, usage: Usage = noUsage): Result {
+  return { ...usage, content: '', finish_reason: 'error', error_code };
+}
+
+export async function cancel(client: PoolClient, operation: Operation) {
+  if (operation.terminal_at) return operation;
+  const usage = operation.provider_started_at ? reservedUsage(operation) : noUsage;
+  return finish(client, operation, 'canceled', { ...usage, error_code: null, content: '', finish_reason: 'canceled' });
+}
+
+export async function processNext(pool: Pool, protection: Protection, openRouter?: GenerationAdapter) {
+  const work = await transaction(pool, async (client) => {
     const { rows: [operation] } = await client.query<Operation & { request_snapshot: Buffer; expired: boolean }>(`
       SELECT o.*, b.request_snapshot, clock_timestamp() >= o.deadline_at AS expired
       FROM prism_outbox b JOIN prism_operations o ON o.id = b.operation_id
-      WHERE o.terminal_at IS NULL ORDER BY o.accepted_at, o.id LIMIT 1 FOR UPDATE OF o SKIP LOCKED
+      WHERE o.terminal_at IS NULL AND (o.provider_started_at IS NULL OR o.deadline_at <= clock_timestamp())
+      ORDER BY o.accepted_at, o.id LIMIT 1 FOR UPDATE OF o SKIP LOCKED
     `);
     if (!operation) return false;
     if (operation.expired) {
-      await finish(client, operation, 'failed', { ...noUsage, error_code: 'deadline_exceeded', content: '', finish_reason: 'error' });
+      const result = operation.provider_started_at
+        ? failure('provider_outcome_unknown', reservedUsage(operation))
+        : failure('deadline_exceeded');
+      await finish(client, operation, 'failed', result);
       return true;
     }
 
-    // The fixture has no external side effects. The row lock is held through settlement.
     const input = protection.decrypt(operation.id, operation.request_snapshot);
+    if (operation.provider !== fixture.provider) {
+      if (operation.provider !== 'openrouter' || !openRouter) {
+        await finish(client, operation, 'failed', failure('provider_unavailable'));
+        return true;
+      }
+      // Commit the dispatch intent before making a billable call. An expired claim is settled without redispatch.
+      await client.query('UPDATE prism_operations SET provider_started_at = clock_timestamp() WHERE id = $1', [operation.id]);
+      return { operation, input, generate: openRouter };
+    }
+
     const fixtureText = 'Prism fixture response.';
     const content = fixtureText.slice(0, input.max_output_tokens);
     await finish(client, operation, 'succeeded', {
@@ -158,6 +189,35 @@ export async function processNext(pool: Pool, protection: Protection) {
     });
     return true;
   });
+  if (typeof work === 'boolean') return work;
+
+  const { operation, input, generate } = work;
+  const remaining = operation.deadline_at.getTime() - Date.now();
+  const outcome = remaining > 0 ? await generate(input, Math.min(remaining, 15_000)) : undefined;
+
+  await transaction(pool, async (client) => {
+    const { rows: [pending] } = await client.query<Operation & { expired: boolean }>(`
+      SELECT *, clock_timestamp() >= deadline_at AS expired FROM prism_operations
+      WHERE id = $1 AND terminal_at IS NULL FOR UPDATE
+    `, [operation.id]);
+    if (!pending) return;
+
+    if (!outcome) {
+      await finish(client, pending, 'failed', failure('deadline_exceeded'));
+    } else if ('error_code' in outcome) {
+      const usage = outcome.usage ?? (outcome.possiblyBillable ? reservedUsage(pending) : noUsage);
+      await finish(client, pending, 'failed', failure(outcome.error_code, usage));
+    } else {
+      const usage = outcome.usage ?? reservedUsage(pending);
+      if (pending.expired) {
+        await finish(client, pending, 'failed', failure('deadline_exceeded', usage));
+      } else {
+        const { content, finish_reason } = outcome;
+        await finish(client, pending, 'succeeded', { ...usage, content, finish_reason, error_code: null });
+      }
+    }
+  });
+  return true;
 }
 
 export async function readUsage(client: PoolClient, owner: Identity) {

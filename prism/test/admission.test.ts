@@ -6,6 +6,7 @@ import { test } from 'node:test';
 import { createApp } from '../src/app.js';
 import { connect } from '../src/db.js';
 import { requestProtection } from '../src/generation.js';
+import { openRouterAdapter } from '../src/openrouter.js';
 import { expireRetainedData, processNext } from '../src/operations.js';
 
 test('M1 local gateway shares admission and key state across replicas', async (t) => {
@@ -46,8 +47,8 @@ test('M1 local gateway shares admission and key state across replicas', async (t
   const ctl = (...args: string[]) => JSON.parse(execFileSync(process.execPath, ['--import', 'tsx', 'src/ctl.ts', ...args], {
     env: { ...process.env, DATABASE_URL: databaseUrl.href }, encoding: 'utf8',
   }));
-  assert.deepEqual(ctl('migrate'), { version: 2 });
-  assert.deepEqual(ctl('migrate'), { version: 2 });
+  assert.deepEqual(ctl('migrate'), { version: 3 });
+  assert.deepEqual(ctl('migrate'), { version: 3 });
   if (appDatabase) {
     await assert.rejects(databasePools[0].query('UPDATE prism_api_keys SET revoked_at = NULL WHERE false'), { code: '42501' });
     await assert.rejects(databasePools[1].query('SELECT * FROM prism_key_events'), { code: '42501' });
@@ -150,4 +151,54 @@ test('M1 local gateway shares admission and key state across replicas', async (t
   assert.equal((await generate(1, rotated.api_key, idempotencyKey)).status, 410);
   const { rows } = await schemaAdmin.query('SELECT action FROM prism_key_events WHERE key_id IN ($1, $2) ORDER BY id', [original.key_id, rotated.key_id]);
   assert.deepEqual(rows.map(({ action }) => action), ['issued', 'rotated', 'revoked']);
+
+  const liveServer = createApp(databasePools[0], protection, true).listen(0, '127.0.0.1');
+  servers.push(liveServer);
+  await once(liveServer, 'listening');
+  const liveAddress = liveServer.address();
+  assert.ok(liveAddress && typeof liveAddress !== 'string');
+  urls.push(`http://127.0.0.1:${liveAddress.port}`);
+  const liveKey = ctl('issue-key', anotherTenant, outsider, 'generate,read,usage').api_key;
+  const liveRequest = { messages: [{ role: 'user', content: 'A synthetic prompt' }], model: 'openai/gpt-4.1-mini', max_output_tokens: 8 };
+  function submitLive(replica: number, key: string, input = liveRequest) {
+    return request(replica, '/v1/generations', liveKey, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': key },
+      body: JSON.stringify(input),
+    });
+  }
+
+  assert.equal((await submitLive(0, randomUUID())).status, 422);
+  const liveRequestKey = randomUUID();
+  const queued = await submitLive(2, liveRequestKey);
+  assert.equal(queued.status, 202);
+  const queuedLive = await queued.json();
+  let calls = 0;
+  const adapter = openRouterAdapter('test-key', async (url, options) => {
+    calls++;
+    assert.equal(url, 'https://openrouter.ai/api/v1/chat/completions');
+    const requestBody = JSON.parse(String(options?.body));
+    assert.equal(requestBody.model, liveRequest.model);
+    assert.deepEqual(requestBody.messages, liveRequest.messages);
+    assert.equal(requestBody.max_tokens, 8);
+    assert.equal(await processNext(databasePools[1], protection, adapter), false);
+    return Response.json({ choices: [{ message: { content: 'Hello' }, finish_reason: 'stop' }], usage: { prompt_tokens: 6, completion_tokens: 1 } });
+  });
+  assert.equal(await processNext(databasePools[0], protection, adapter), true);
+  const liveResult = await (await request(2, queuedLive.links.result, liveKey)).json();
+  assert.equal(liveResult.content, 'Hello');
+  assert.deepEqual(liveResult.model, { id: liveRequest.model, provider: 'openrouter' });
+  assert.deepEqual(liveResult.usage, { input_tokens: 6, output_tokens: 1, estimated: false });
+  assert.equal((await (await submitLive(2, liveRequestKey)).json()).id, queuedLive.id);
+  assert.equal(await processNext(databasePools[1], protection, adapter), false);
+  assert.equal(calls, 1);
+
+  const expired = await (await generate(2, liveKey, randomUUID())).json();
+  const { rows: [defaultRoute] } = await schemaAdmin.query('SELECT model FROM prism_operations WHERE id = $1', [expired.id]);
+  assert.equal(defaultRoute.model, 'google/gemini-2.5-flash-lite');
+  await schemaAdmin.query('UPDATE prism_operations SET provider_started_at = now(), deadline_at = now() WHERE id = $1', [expired.id]);
+  assert.equal(await processNext(databasePools[0], protection, adapter), true);
+  const expiredResult = await (await request(2, expired.links.result, liveKey)).json();
+  assert.equal(expiredResult.error.code, 'provider_outcome_unknown');
+  assert.deepEqual(expiredResult.usage, { input_tokens: 30, output_tokens: 8, estimated: true });
+  assert.equal(calls, 1);
 });
