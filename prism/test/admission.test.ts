@@ -3,9 +3,11 @@ import { execFileSync } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { test } from 'node:test';
+import { setTimeout } from 'node:timers/promises';
 import { createApp } from '../src/app.js';
 import { connect } from '../src/db.js';
 import { requestProtection } from '../src/generation.js';
+import { complexModel, fastModel } from '../src/models.js';
 import { openRouterAdapter } from '../src/openrouter.js';
 import { expireRetainedData, processNext } from '../src/operations.js';
 
@@ -47,8 +49,8 @@ test('M1 local gateway shares admission and key state across replicas', async (t
   const ctl = (...args: string[]) => JSON.parse(execFileSync(process.execPath, ['--import', 'tsx', 'src/ctl.ts', ...args], {
     env: { ...process.env, DATABASE_URL: databaseUrl.href }, encoding: 'utf8',
   }));
-  assert.deepEqual(ctl('migrate'), { version: 3 });
-  assert.deepEqual(ctl('migrate'), { version: 3 });
+  assert.deepEqual(ctl('migrate'), { version: 4 });
+  assert.deepEqual(ctl('migrate'), { version: 4 });
   if (appDatabase) {
     await assert.rejects(databasePools[0].query('UPDATE prism_api_keys SET revoked_at = NULL WHERE false'), { code: '42501' });
     await assert.rejects(databasePools[1].query('SELECT * FROM prism_key_events'), { code: '42501' });
@@ -201,4 +203,55 @@ test('M1 local gateway shares admission and key state across replicas', async (t
   assert.equal(expiredResult.error.code, 'provider_outcome_unknown');
   assert.deepEqual(expiredResult.usage, { input_tokens: 30, output_tokens: 8, estimated: true });
   assert.equal(calls, 1);
+
+  const routingUser = ctl('create-principal', tenant, 'Routing evaluator', 'user').principal_id;
+  const routingKey = ctl('issue-key', tenant, routingUser, 'generate,read').api_key;
+  let embeddings = 0;
+  let classifications = 0;
+  let generations = 0;
+  const embed = async (prompt: string) => {
+    embeddings++;
+    if (prompt === 'Say hello') return;
+    return prompt.startsWith('Debug') ? [1, 0] : [0.97, 0.03];
+  };
+  const routeAdapter = openRouterAdapter('test-key', async (_url, options) => {
+    const input = JSON.parse(String(options?.body));
+    const isClassification = input.messages[0].role === 'system';
+    if (isClassification) {
+      classifications++;
+      assert.equal(await processNext(databasePools[1], protection, routeAdapter, embed), false);
+    } else {
+      generations++;
+    }
+    return Response.json({ choices: [{ message: { content: isClassification ? 'COMPLEX' : 'Generated' }, finish_reason: 'stop' }] });
+  });
+
+  async function runRouted(prompt: string, apiKey = routingKey) {
+    const accepted = await generate(2, apiKey, randomUUID(), prompt);
+    assert.equal(accepted.status, 202);
+    const operation = await accepted.json();
+    assert.equal(await processNext(databasePools[0], protection, routeAdapter, embed), true);
+    return (await request(2, operation.links.result, apiKey)).json();
+  }
+
+  for (const [prompt, source] of [
+    ['Debug a crash in a queue worker', 'classifier'],
+    ['Investigate why a queue worker crashes', 'semantic_cache'],
+    ['Debug a crash in a queue worker', 'exact_cache'],
+  ]) {
+    const routed = await runRouted(prompt);
+    assert.equal(routed.model.id, complexModel);
+    assert.equal(routed.routing.source, source);
+    if (source === 'semantic_cache') await setTimeout(1_050);
+  }
+  const fallback = await runRouted('Say hello');
+  assert.equal(fallback.model.id, fastModel);
+  assert.equal(fallback.routing.source, 'rules');
+  const otherOwner = await runRouted('Debug a crash in a queue worker', otherKey.api_key);
+  assert.equal(otherOwner.routing.source, 'classifier');
+  await setTimeout(1_050);
+  await schemaAdmin.query('UPDATE prism_routing_cache SET expires_at = now() WHERE principal_id = $1', [routingUser]);
+  const stale = await runRouted('Debug a crash in a queue worker');
+  assert.equal(stale.routing.source, 'classifier');
+  assert.deepEqual({ embeddings, classifications, generations }, { embeddings: 5, classifications: 3, generations: 6 });
 });

@@ -86,23 +86,37 @@ export function requestProtection() {
   const key = Buffer.from(configuredKey, 'hex');
   const fingerprintKey = createHmac('sha256', key).update('prism-fingerprint-v1').digest();
 
+  function encrypt(context: string, payload: unknown) {
+    const nonce = randomBytes(12);
+    const cipher = createCipheriv('aes-256-gcm', key, nonce);
+    cipher.setAAD(Buffer.from(context));
+    const encrypted = Buffer.concat([cipher.update(JSON.stringify(payload), 'utf8'), cipher.final()]);
+    return Buffer.concat([nonce, cipher.getAuthTag(), encrypted]);
+  }
+
+  function decrypt(context: string, snapshot: Buffer) {
+    const decipher = createDecipheriv('aes-256-gcm', key, snapshot.subarray(0, 12));
+    decipher.setAAD(Buffer.from(context));
+    decipher.setAuthTag(snapshot.subarray(12, 28));
+    return JSON.parse(Buffer.concat([decipher.update(snapshot.subarray(28)), decipher.final()]).toString('utf8'));
+  }
+
   return {
     fingerprint(owner: Identity, generation: Generation) {
       return createHmac('sha256', fingerprintKey)
         .update(JSON.stringify([owner.tenant_id, owner.principal_id, generation])).digest();
     },
     encrypt(operationId: string, snapshot: PreparedGeneration) {
-      const nonce = randomBytes(12);
-      const cipher = createCipheriv('aes-256-gcm', key, nonce);
-      cipher.setAAD(Buffer.from(operationId));
-      const encrypted = Buffer.concat([cipher.update(JSON.stringify(snapshot), 'utf8'), cipher.final()]);
-      return Buffer.concat([nonce, cipher.getAuthTag(), encrypted]);
+      return encrypt(operationId, snapshot);
     },
     decrypt(operationId: string, snapshot: Buffer): PreparedGeneration {
-      const decipher = createDecipheriv('aes-256-gcm', key, snapshot.subarray(0, 12));
-      decipher.setAAD(Buffer.from(operationId));
-      decipher.setAuthTag(snapshot.subarray(12, 28));
-      return JSON.parse(Buffer.concat([decipher.update(snapshot.subarray(28)), decipher.final()]).toString('utf8'));
+      return decrypt(operationId, snapshot);
+    },
+    encryptEmbedding(fingerprint: Buffer, embedding: number[]) {
+      return encrypt(`routing:${fingerprint.toString('hex')}`, embedding);
+    },
+    decryptEmbedding(fingerprint: Buffer, snapshot: Buffer): number[] {
+      return decrypt(`routing:${fingerprint.toString('hex')}`, snapshot);
     },
   };
 }

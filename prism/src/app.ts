@@ -15,7 +15,7 @@ export function createApp(pool?: Pool, protection?: ReturnType<typeof requestPro
   app.get('/ready', async (_request, response) => {
     if (pool && protection) {
       try {
-        await pool.query('SELECT provider_started_at FROM prism_operations LIMIT 0');
+        await pool.query('SELECT routing_started_at FROM prism_operations LIMIT 0');
         response.json({ status: 'ready' });
         return;
       } catch {

@@ -12,6 +12,9 @@ type CompletionResult =
   | { error_code: string; usage?: Usage; possiblyBillable: boolean };
 
 export type GenerationAdapter = (input: PreparedGeneration, timeoutMs: number) => Promise<CompletionResult>;
+export type EmbeddingAdapter = (text: string) => Promise<number[] | undefined>;
+export const embeddingModel = 'openai/text-embedding-3-small';
+export const embeddingDimensions = 256;
 
 function tokenCount(value: unknown): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 2_147_483_647;
@@ -61,10 +64,35 @@ export function openRouterAdapter(apiKey: string, request = fetch): GenerationAd
   };
 }
 
-export function configuredOpenRouterAdapter() {
+export function openRouterEmbedder(apiKey: string, request = fetch): EmbeddingAdapter {
+  return async (text) => {
+    try {
+      const response = await request('https://openrouter.ai/api/v1/embeddings', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: embeddingModel, dimensions: embeddingDimensions, input: text }),
+        redirect: 'error',
+        signal: AbortSignal.timeout(3_000),
+      });
+      if (!response.ok) {
+        await response.body?.cancel();
+        return;
+      }
+      const payload = await response.json();
+      const vector: unknown = payload?.data?.[0]?.embedding;
+      if (Array.isArray(vector) && vector.length === embeddingDimensions && vector.every(Number.isFinite) && vector.some(Boolean)) {
+        return vector;
+      }
+    } catch {
+      return;
+    }
+  };
+}
+
+export function configuredOpenRouter() {
   const path = process.env.OPENROUTER_API_KEY_FILE;
   if (!path) return;
   const key = readFileSync(path, 'utf8').trim();
   if (!key || /\s/.test(key)) throw new Error('OPENROUTER_API_KEY_FILE must contain one API key.');
-  return openRouterAdapter(key);
+  return { generate: openRouterAdapter(key), embed: openRouterEmbedder(key) };
 }

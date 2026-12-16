@@ -5,7 +5,7 @@ services:
 
   worker:
     user: '${PRISM_WORKER_UID:?Set PRISM_WORKER_UID to your host user ID}:${PRISM_WORKER_GID:?Set PRISM_WORKER_GID to your host group ID}'
-    stop_grace_period: 20s
+    stop_grace_period: 30s
     environment:
       OPENROUTER_API_KEY_FILE: /run/secrets/openrouter_api_key
     secrets: [app_db_password, prism_data_key, openrouter_api_key]

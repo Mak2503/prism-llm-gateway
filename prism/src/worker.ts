@@ -1,12 +1,12 @@
 import type { Pool } from 'pg';
 import type { requestProtection } from './generation.js';
-import type { GenerationAdapter } from './openrouter.js';
+import type { configuredOpenRouter } from './openrouter.js';
 import { expireRetainedData, processNext } from './operations.js';
 
 const pollInterval = 250;
 const maxRetryDelay = 30_000;
 
-export function startWorker(pool: Pool, protection: ReturnType<typeof requestProtection>, openRouter?: GenerationAdapter) {
+export function startWorker(pool: Pool, protection: ReturnType<typeof requestProtection>, openRouter?: ReturnType<typeof configuredOpenRouter>) {
   let timer: NodeJS.Timeout | undefined;
   let activeWork: Promise<void>;
   let nextCleanup = 0;
@@ -23,7 +23,7 @@ export function startWorker(pool: Pool, protection: ReturnType<typeof requestPro
           nextCleanup = Date.now() + 60_000;
         }
         stage = 'generation processing';
-        await processNext(pool, protection, openRouter);
+        await processNext(pool, protection, openRouter?.generate, openRouter?.embed);
         delay = pollInterval;
       } catch (error) {
         delay = delay === pollInterval ? 1_000 : Math.min(delay * 2, maxRetryDelay);

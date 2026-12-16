@@ -61,7 +61,11 @@ PRISM_WORKER_UID="$(id -u)" PRISM_WORKER_GID="$(id -g)" \
   docker compose -f compose.yaml -f compose.openrouter.yaml up --build --wait
 ```
 
-In this configuration, `POST /v1/generations` uses `google/gemini-2.5-flash-lite` by default. Set `model` in the JSON body to `openai/gpt-4.1-mini` to select that model or to `prism-fixture` for the fixed local response. Poll the same `/result` URL for the answer and usage. An attempt with an uncertain outcome settles with estimated usage. Canceling a live job after dispatch stops local delivery and records estimated usage for the in-flight request.
+Omit `model` to let Prism route simple tasks to `google/gemini-2.5-flash-lite` and complex tasks to `openai/gpt-4.1-mini`. You can set either model explicitly or select `prism-fixture` for the fixed local response. Poll `/result` for the answer, the chosen model, and generation usage.
+
+For a single user message up to 4 KB, the worker checks for an exact routing decision, then uses an OpenRouter embedding to look for similar prompts. On a cache miss, it asks Gemini Flash-Lite to classify the task. Each user's cache stores encrypted embeddings and model choices for 24 hours. Only the model choice is reused. The `routing.source` field indicates the classifier, cache, or local rules that selected the model. Local rules handle larger prompts, conversations, and unavailable routing calls. Embedding and classification calls use the OpenRouter key's spending allowance. The API reports generation tokens in `usage`.
+
+An attempt with an uncertain outcome settles with estimated usage. Canceling a live job after dispatch stops local delivery and records estimated usage for the in-flight request.
 
 To return to fixture-only mode, run `docker compose up --wait` with the base configuration.
 

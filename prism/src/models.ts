@@ -6,7 +6,10 @@ export const fixture = {
   supportsTemperature: false,
 };
 
-const openRouterModels = ['google/gemini-2.5-flash-lite', 'openai/gpt-4.1-mini'].map((model) => ({
+export const fastModel = 'google/gemini-2.5-flash-lite';
+export const complexModel = 'openai/gpt-4.1-mini';
+
+const openRouterModels = [fastModel, complexModel].map((model) => ({
   model,
   provider: 'openrouter',
   contextTokens: 16_384, // Prism's local demo limit applies to both upstream models.

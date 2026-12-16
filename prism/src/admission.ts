@@ -17,7 +17,9 @@ export async function lockAdmission(client: PoolClient) {
 
 export async function checkAdmission(
   client: PoolClient, identity: Identity, requestedTokens: number, now: Date, route: { model: string; provider: string },
+  modelOnly = false,
 ) {
+  const applicableLimits = modelOnly ? scopes.filter(({ name }) => name === 'model') : scopes;
   const { rows } = await client.query<{
     scope: string; minute: number; burst: number; daily: number; concurrency: number; tokens: number;
     minute_reset: Date | null; burst_reset: Date | null;
@@ -45,10 +47,10 @@ export async function checkAdmission(
       WHEN 'global' THEN true END
     LEFT JOIN prism_usage u ON u.operation_id = o.id
     GROUP BY scope
-  `, [now, scopes.map(({ name }) => name), identity.tenant_id, identity.principal_id, route.model, route.provider]);
+  `, [now, applicableLimits.map(({ name }) => name), identity.tenant_id, identity.principal_id, route.model, route.provider]);
 
   const nextDay = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1);
-  for (const limit of scopes) {
+  for (const limit of applicableLimits) {
     const usage = rows.find(({ scope }) => scope === limit.name)!;
     const reset = Math.max(
       usage.minute >= limit.minute ? usage.minute_reset!.getTime() : 0,
