@@ -50,7 +50,20 @@ curl -i http://127.0.0.1:3000/v1/generations \
 
 Use the returned `Location` to poll status, append `/result` to retrieve the outcome, or send `POST` to `/cancel` on that operation path. `GET /v1/usage` returns the signed-in principal’s UTC-day totals and active token reservations. Repeat the original payload and idempotency key to recover the same operation. The fixture uses UTF-8 byte counts and message overhead as a conservative token estimate. It returns fixed text without sending the prompt to a provider.
 
-The local cohort allows five accepted generations per principal per UTC day and one active generation per principal. Credentials for the same principal share limits. Status and result polling, cancellation, and usage reads have independent allowances. The gateway uses PostgreSQL row locks to coordinate fixture work across local replicas. Hosted operator sign-in, production edge limits, provider routing and settlement, SSE, and the web dashboard are tracked in [the milestone plan](../milestone.md).
+The local cohort allows five accepted generations per principal per UTC day and one active generation per principal. Credentials for the same principal share limits. Status and result polling, stream connections, cancellation, and usage reads have independent allowances. Hosted operator sign-in, production edge limits, and the web dashboard are tracked in [the milestone plan](../milestone.md).
+
+## Stream and resume a response
+
+Submit a generation as above and set `PRISM_OPERATION_PATH` to its `Location` path, such as `/v1/operations/<id>`. Open the event stream with the Prism key.
+
+```sh
+curl -N "http://127.0.0.1:3000${PRISM_OPERATION_PATH}/events" \
+  -H "Authorization: Bearer $PRISM_API_KEY"
+```
+
+Append the `text` from each `delta` event in order. The final `terminal` event has the status, token usage, and any operation error. If the connection drops, repeat the request with `-H 'Last-Event-ID: 1'`, replacing `1` with the most recent event ID your client processed. Prism resumes the same job. An acknowledged terminal event returns `204`. Events expire one hour after completion and return `410` after that. Results stay available for 24 hours.
+
+In OpenRouter mode, Prism saves deltas as the provider sends them. A canceled or interrupted job can retain text sent before it stopped. Prism aborts the upstream HTTP stream when cancellation wins, and the usage lookup can reconcile tokens if the provider generation ID is known. Provider content-filter blocks and output-size and encoding checks apply to streaming. Each API process supports up to ten concurrent event streams and closes individual connections after 75 seconds.
 
 ## Use OpenRouter locally
 

@@ -71,7 +71,7 @@ function secondsUntil(reset: number, now: Date) {
   return Math.max(1, Math.ceil((reset - now.getTime()) / 1_000));
 }
 
-const recoveryLimits = { read: 120, cancel: 30, usage: 30 };
+const recoveryLimits = { read: 120, cancel: 30, usage: 30, stream: 30 };
 
 export async function checkRecovery(client: PoolClient, identity: Identity, action: keyof typeof recoveryLimits) {
   const { rows: [window] } = await client.query<{ count: number; retry_after: number }>(`

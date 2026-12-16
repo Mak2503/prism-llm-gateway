@@ -8,7 +8,7 @@ import { createApp } from '../src/app.js';
 import { connect } from '../src/db.js';
 import { requestProtection } from '../src/generation.js';
 import { complexModel, fastModel } from '../src/models.js';
-import { openRouterAdapter, openRouterUsageLookup } from '../src/openrouter.js';
+import { openRouterAdapter, openRouterStreamAdapter, openRouterUsageLookup } from '../src/openrouter.js';
 import { expireRetainedData, processNext } from '../src/operations.js';
 import { reconcileNextUsage } from '../src/reconciliation.js';
 
@@ -50,8 +50,8 @@ test('M1 local gateway shares admission and key state across replicas', async (t
   const ctl = (...args: string[]) => JSON.parse(execFileSync(process.execPath, ['--import', 'tsx', 'src/ctl.ts', ...args], {
     env: { ...process.env, DATABASE_URL: databaseUrl.href }, encoding: 'utf8',
   }));
-  assert.deepEqual(ctl('migrate'), { version: 6 });
-  assert.deepEqual(ctl('migrate'), { version: 6 });
+  assert.deepEqual(ctl('migrate'), { version: 7 });
+  assert.deepEqual(ctl('migrate'), { version: 7 });
   if (appDatabase) {
     await assert.rejects(databasePools[0].query('UPDATE prism_api_keys SET revoked_at = NULL WHERE false'), { code: '42501' });
     await assert.rejects(databasePools[1].query('SELECT * FROM prism_key_events'), { code: '42501' });
@@ -391,4 +391,131 @@ test('M1 local gateway shares admission and key state across replicas', async (t
   assert.equal(usageAfter.output_tokens, usageBefore.output_tokens - originalResult.usage.output_tokens - canceledResult.usage.output_tokens + 1);
   assert.deepEqual(await (await request(2, recoverable.links.result, recoveryKey)).json(), originalResult);
   assert.deepEqual(await (await request(2, canceledLive.links.result, recoveryKey)).json(), canceledResult);
+
+  function readFrames(body: string) {
+    return body.split('\n\n').filter((frame) => frame.includes('event: ')).map((frame) => {
+      const lines = frame.split('\n');
+      return {
+        id: Number(lines.find((line) => line.startsWith('id: '))?.slice(4)),
+        kind: lines.find((line) => line.startsWith('event: '))?.slice(7),
+        payload: JSON.parse(lines.find((line) => line.startsWith('data: '))!.slice(6)),
+      };
+    });
+  }
+
+  const fixtureEvents = await request(0, first.links.events, rotated.api_key);
+  assert.equal(fixtureEvents.status, 410); // The earlier retention test aged this operation by 25 hours.
+  const fixtureStreamUser = ctl('create-principal', tenant, 'Stream evaluator', 'user').principal_id;
+  const { api_key: streamKey, key_id: streamKeyId } = ctl('issue-key', tenant, fixtureStreamUser, 'generate,read,cancel');
+  const fixtureOperation = await (await generate(0, streamKey, randomUUID())).json();
+  assert.equal(await processNext(databasePools[0], protection), true);
+  assert.equal((await fetch(`${urls[0]}${fixtureOperation.links.events}`)).status, 401);
+  assert.equal((await request(0, fixtureOperation.links.events, otherKey.api_key)).status, 404);
+  assert.equal((await request(0, fixtureOperation.links.events, streamKey, { headers: { 'Last-Event-ID': '999' } })).status, 400);
+  const fixtureReplay = await request(0, fixtureOperation.links.events, streamKey);
+  assert.equal(fixtureReplay.headers.get('content-type'), 'text/event-stream; charset=utf-8');
+  const allFrames = readFrames(await fixtureReplay.text());
+  const fixtureResult = await (await request(0, fixtureOperation.links.result, streamKey)).json();
+  const { content: fixtureContent, ...fixtureTerminal } = fixtureResult;
+  assert.deepEqual(allFrames, [
+    { id: 1, kind: 'delta', payload: { text: fixtureContent } },
+    { id: 2, kind: 'terminal', payload: fixtureTerminal },
+  ]);
+  assert.deepEqual(readFrames(await (await request(0, fixtureOperation.links.events, streamKey, {
+    headers: { 'Last-Event-ID': '1' },
+  })).text()), [allFrames[1]]);
+  assert.equal((await request(0, fixtureOperation.links.events, streamKey, { headers: { 'Last-Event-ID': '2' } })).status, 204);
+  await schemaAdmin.query("UPDATE prism_operations SET terminal_at = now() - interval '2 hours' WHERE id = $1", [fixtureOperation.id]);
+  await expireRetainedData(databasePools[1]);
+  assert.equal((await request(0, fixtureOperation.links.events, streamKey)).status, 410);
+  assert.deepEqual(await (await request(0, fixtureOperation.links.result, streamKey)).json(), fixtureResult);
+
+  const queuedStream = await (await submitLive(2, randomUUID(), liveRequest, streamKey)).json();
+  const encoder = new TextEncoder();
+  const frame = (data: object) => encoder.encode(`data: ${JSON.stringify(data)}\r\n\r\n`);
+  let upstream!: ReadableStreamDefaultController<Uint8Array>;
+  let streamCalls = 0;
+  const streamingAdapter = openRouterStreamAdapter('test-key', async (_resource, options) => {
+    streamCalls++;
+    assert.equal(JSON.parse(String(options?.body)).stream, true);
+    return new Response(new ReadableStream<Uint8Array>({
+      start(controller) {
+        upstream = controller;
+        const chunk = frame({ id: 'gen-stream', choices: [{ delta: { content: 'A🙂' } }] });
+        const split = chunk.indexOf(240) + 2;
+        upstream.enqueue(chunk.subarray(0, split));
+        upstream.enqueue(chunk.subarray(split));
+      },
+    }));
+  });
+  const running = processNext(databasePools[0], protection, adapter, undefined, streamingAdapter);
+  const active = await request(2, queuedStream.links.events, streamKey, { signal: AbortSignal.timeout(5_000) });
+  const reader = active.body!.getReader();
+  const decoder = new TextDecoder();
+  let observed = '';
+  while (!readFrames(observed.slice(0, observed.lastIndexOf('\n\n') + 2)).length) {
+    const chunk = await reader.read();
+    assert.equal(chunk.done, false);
+    observed += decoder.decode(chunk.value, { stream: true });
+  }
+  assert.deepEqual(readFrames(observed), [{ id: 1, kind: 'delta', payload: { text: 'A🙂' } }]);
+  await reader.cancel();
+  assert.equal((await request(2, queuedStream.links.result, streamKey)).status, 202);
+  assert.equal(await processNext(databasePools[1], protection, adapter, undefined, streamingAdapter), false);
+  const resumed = await request(2, queuedStream.links.events, streamKey, { headers: { 'Last-Event-ID': '1' } });
+  upstream.enqueue(frame({ choices: [{ delta: { content: 'B' }, finish_reason: 'stop' }] }));
+  upstream.enqueue(frame({ choices: [], usage: { prompt_tokens: 6, completion_tokens: 3 } }));
+  upstream.enqueue(encoder.encode('data: [DONE]\n\n'));
+  upstream.close();
+  await running;
+  const resumedFrames = readFrames(await resumed.text());
+  const { content: streamedContent, ...streamTerminal } = await (await request(2, queuedStream.links.result, streamKey)).json();
+  assert.equal(streamedContent, 'A🙂B');
+  assert.deepEqual(resumedFrames, [
+    { id: 2, kind: 'delta', payload: { text: 'B' } },
+    { id: 3, kind: 'terminal', payload: streamTerminal },
+  ]);
+  assert.equal(streamCalls, 1);
+
+  await setTimeout(1_050);
+  const interruptedStream = await (await submitLive(2, randomUUID(), liveRequest, streamKey)).json();
+  const blockedAdapter = openRouterStreamAdapter('test-key', async () => new Response(new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(frame({ id: 'gen-blocked', choices: [{ delta: { content: 'Partial' } }] }));
+      controller.enqueue(frame({ choices: [{ delta: { content: 'Blocked by provider' }, finish_reason: 'content_filter' }] }));
+      controller.close();
+    },
+  })));
+  assert.equal(await processNext(databasePools[0], protection, adapter, undefined, blockedAdapter), true);
+  const blockedResult = await (await request(2, interruptedStream.links.result, streamKey)).json();
+  assert.equal(blockedResult.content, 'Partial');
+  assert.equal(blockedResult.error.code, 'policy_blocked');
+  const blockedFrames = readFrames(await (await request(2, interruptedStream.links.events, streamKey)).text());
+  assert.equal(blockedFrames[0].payload.text, 'Partial');
+  assert.equal(blockedFrames[1].payload.error.code, 'policy_blocked');
+
+  const cancelStream = await (await submitLive(2, randomUUID(), liveRequest, streamKey)).json();
+  let wasAborted = false;
+  assert.equal(await processNext(databasePools[0], protection, adapter, undefined, async (_input, _timeout, signal, emit) => {
+    assert.equal(await emit('Before cancellation', 'gen-cancel-stream'), true);
+    const canceled = await request(2, cancelStream.links.cancel, streamKey, { method: 'POST' });
+    assert.equal((await canceled.json()).status, 'canceled');
+    await once(signal, 'abort', { signal: AbortSignal.timeout(2_000) });
+    wasAborted = true;
+    return { error_code: 'provider_stream_interrupted', possiblyBillable: true };
+  }), true);
+  assert.equal(wasAborted, true);
+  const canceledFrames = readFrames(await (await request(2, cancelStream.links.events, streamKey)).text());
+  assert.equal(canceledFrames[0].payload.text, 'Before cancellation');
+  assert.equal(canceledFrames[1].payload.status, 'canceled');
+
+  await setTimeout(1_050);
+  const revocation = await (await generate(0, streamKey, randomUUID())).json();
+  const revokedStream = await request(0, revocation.links.events, streamKey, { signal: AbortSignal.timeout(8_000) });
+  assert.equal(revokedStream.status, 200);
+  assert.equal(ctl('revoke-key', streamKeyId).revoked, true);
+  const [connectionError] = readFrames(await revokedStream.text());
+  assert.equal(connectionError.kind, 'connection_error');
+  assert.equal(connectionError.payload.error.code, 'unauthorized');
+  assert.equal(await processNext(databasePools[0], protection), true);
 });

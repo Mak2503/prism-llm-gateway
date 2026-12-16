@@ -2,7 +2,7 @@ export const fixture = {
   model: 'prism-fixture',
   provider: 'fixture',
   contextTokens: 16_384,
-  capabilities: ['text'],
+  capabilities: ['text', 'streaming'],
   supportsTemperature: false,
 };
 
@@ -13,7 +13,7 @@ const openRouterModels = [fastModel, complexModel].map((model) => ({
   model,
   provider: 'openrouter',
   contextTokens: 16_384, // Prism's local demo limit applies to both upstream models.
-  capabilities: ['text'],
+  capabilities: ['text', 'streaming'],
   supportsTemperature: true,
 }));
 

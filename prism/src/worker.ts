@@ -25,7 +25,7 @@ export function startWorker(pool: Pool, protection: ReturnType<typeof requestPro
           nextCleanup = Date.now() + 60_000;
         }
         stage = 'generation processing';
-        await processNext(pool, protection, openRouter?.generate, openRouter?.embed);
+        await processNext(pool, protection, openRouter?.generate, openRouter?.embed, openRouter?.stream);
         if (openRouter && !stopping && Date.now() >= nextReconciliation) {
           stage = 'provider usage reconciliation';
           await reconcileNextUsage(pool, openRouter.lookupUsage);

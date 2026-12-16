@@ -5,9 +5,10 @@ import { checkAdmission, lockAdmission } from './admission.js';
 import type { Identity } from './auth.js';
 import { transaction } from './db.js';
 import { ApiError } from './errors.js';
+import { appendEvents, eventRetention, maxDeltaEvents, maxOutputBytes, textEvents, validOutput } from './events.js';
 import { prepareGeneration, type requestProtection, type validateGeneration } from './generation.js';
 import { fixture } from './models.js';
-import type { EmbeddingAdapter, GenerationAdapter } from './openrouter.js';
+import type { EmbeddingAdapter, GenerationAdapter, StreamAdapter } from './openrouter.js';
 import { queueUsageReconciliation } from './reconciliation.js';
 import { routePrompt } from './routing.js';
 
@@ -28,6 +29,7 @@ type Operation = Identity & {
   routing_started_at: Date | null;
   next_attempt_at: Date | null;
   attempt_count: number;
+  event_count: number;
 };
 
 type Usage = { input_tokens: number; output_tokens: number; estimated: boolean };
@@ -51,8 +53,8 @@ export function describe(operation: Operation) {
     deadline_at: operation.deadline_at,
     dedup_expires_at: operation.dedup_expires_at,
     result_expires_at: expiresAt(operation),
-    events_expires_at: null,
-    links: { self: path, result: `${path}/result`, cancel: `${path}/cancel` },
+    events_expires_at: operation.terminal_at && operation.event_count ? new Date(operation.terminal_at.getTime() + eventRetention) : null,
+    links: { self: path, result: `${path}/result`, cancel: `${path}/cancel`, events: `${path}/events` },
   };
 }
 
@@ -121,15 +123,19 @@ export async function readResult(client: PoolClient, operation: Operation) {
     WHERE r.operation_id = $1 AND clock_timestamp() < $2
   `, [operation.id, expiresAt(operation)]);
   if (!result) throw new ApiError(410, 'result_expired', 'The retained result has expired.', false, undefined, operation.id);
-  const { content, finish_reason, error_code, ...usage } = result;
+  const { finish_reason, usage, error, ...metadata } = terminalEvent(operation, result);
+  return { ...metadata, content: result.content, finish_reason, usage, error };
+}
+
+function terminalEvent(operation: Operation, result: Result) {
+  const { finish_reason, error_code, input_tokens, output_tokens, estimated } = result;
   return {
     operation_id: operation.id,
     status: operation.status,
     model: operation.status === 'succeeded' ? { id: operation.model, provider: operation.provider } : null,
     ...(operation.routing_source ? { routing: { source: operation.routing_source } } : {}),
-    content,
     finish_reason,
-    usage,
+    usage: { input_tokens, output_tokens, estimated },
     error: error_code ? { code: error_code, message: 'The generation could not complete.', retryable: false } : null,
   };
 }
@@ -142,9 +148,20 @@ async function finish(client: PoolClient, operation: Operation, status: Exclude<
     RETURNING *
   `, [operation.id, status]);
   if (!completed) throw new Error('Expected a pending operation while writing its outcome.');
+  if (completed.event_count) {
+    const { rows: [{ content }] } = await client.query<{ content: string }>(`
+      SELECT string_agg(payload->>'text', '' ORDER BY sequence) AS content FROM prism_operation_events
+      WHERE operation_id = $1 AND kind = 'delta'
+    `, [operation.id]);
+    result = { ...result, content };
+  }
   await client.query('INSERT INTO prism_usage VALUES ($1, $2, $3, $4)', [operation.id, result.input_tokens, result.output_tokens, result.estimated]);
   if (result.estimated && operation.provider === 'openrouter') await queueUsageReconciliation(client, operation.id);
   await client.query('INSERT INTO prism_results VALUES ($1, $2, $3, $4)', [operation.id, result.content, result.finish_reason, result.error_code]);
+  const events = completed.event_count ? [] : textEvents(result.content);
+  events.push({ kind: 'terminal', payload: terminalEvent(completed, result) });
+  await appendEvents(client, operation.id, events);
+  completed.event_count += events.length;
   await client.query('DELETE FROM prism_outbox WHERE operation_id = $1', [operation.id]);
   return completed;
 }
@@ -178,7 +195,8 @@ async function beginAttempt(client: PoolClient, operation: Operation, model = op
 
 async function completeAttempt(client: PoolClient, operation: Operation, outcome: string, providerRequestId?: string) {
   await client.query(`
-    UPDATE prism_provider_attempts SET finished_at = clock_timestamp(), outcome = $3, provider_request_id = $4
+    UPDATE prism_provider_attempts SET finished_at = clock_timestamp(), outcome = $3,
+      provider_request_id = coalesce($4, provider_request_id)
     WHERE operation_id = $1 AND attempt_no = $2 AND finished_at IS NULL
   `, [operation.id, operation.attempt_count, outcome, providerRequestId ?? null]);
 }
@@ -190,7 +208,60 @@ export async function cancel(client: PoolClient, operation: Operation) {
   return finish(client, operation, 'canceled', { ...usage, error_code: null, content: '', finish_reason: 'canceled' });
 }
 
-export async function processNext(pool: Pool, protection: Protection, openRouter?: GenerationAdapter, embed?: EmbeddingAdapter) {
+async function streamGeneration(
+  pool: Pool, operationId: string, attempt: number, input: ReturnType<Protection['decrypt']>, timeout: number, stream: StreamAdapter,
+) {
+  const controller = new AbortController();
+  let providerIdSaved = false;
+  let writtenBytes = 0;
+  const monitor = (async () => {
+    try {
+      while (!controller.signal.aborted) {
+        await setTimeout(250, undefined, { signal: controller.signal });
+        const { rowCount } = await pool.query(`
+          SELECT 1 FROM prism_operations WHERE id = $1 AND attempt_count = $2 AND terminal_at IS NULL
+        `, [operationId, attempt]);
+        if (!rowCount) controller.abort();
+      }
+    } catch {
+      controller.abort();
+    }
+  })();
+  try {
+    return await stream(input, timeout, controller.signal, async (text, providerRequestId) => {
+      const bytes = Buffer.byteLength(text);
+      if (!validOutput(text) || writtenBytes + bytes > maxOutputBytes) return false;
+      const events = textEvents(text);
+      const saved = await transaction(pool, async (client) => {
+        const { rows: [pending] } = await client.query<{ event_count: number }>(`
+          SELECT event_count FROM prism_operations WHERE id = $1 AND attempt_count = $2 AND terminal_at IS NULL
+            AND deadline_at > clock_timestamp() FOR UPDATE
+        `, [operationId, attempt]);
+        if (!pending || pending.event_count + events.length > maxDeltaEvents) return false;
+        if (providerRequestId && !providerIdSaved) {
+          await client.query(`
+            UPDATE prism_provider_attempts SET provider_request_id = $3
+            WHERE operation_id = $1 AND attempt_no = $2 AND provider_request_id IS NULL
+          `, [operationId, attempt, providerRequestId]);
+        }
+        await appendEvents(client, operationId, events);
+        return true;
+      });
+      if (saved) {
+        writtenBytes += bytes;
+        if (providerRequestId) providerIdSaved = true;
+      } else {
+        controller.abort();
+      }
+      return saved;
+    });
+  } finally {
+    controller.abort();
+    await monitor;
+  }
+}
+
+export async function processNext(pool: Pool, protection: Protection, openRouter?: GenerationAdapter, embed?: EmbeddingAdapter, stream?: StreamAdapter) {
   const work = await transaction(pool, async (client) => {
     const { rows: [operation] } = await client.query<Operation & { request_snapshot: Buffer; expired: boolean }>(`
       SELECT o.*, b.request_snapshot, clock_timestamp() >= o.deadline_at AS expired
@@ -281,7 +352,10 @@ export async function processNext(pool: Pool, protection: Protection, openRouter
 
   input.model = attempt.model;
   const remaining = operation.deadline_at.getTime() - Date.now();
-  const outcome = remaining > 0 ? await generate(input, Math.min(remaining, maxProviderTimeout)) : undefined;
+  const timeout = Math.min(remaining, maxProviderTimeout);
+  const outcome = timeout <= 0 ? undefined : stream
+    ? await streamGeneration(pool, operation.id, attempt.number, input, timeout, stream)
+    : await generate(input, timeout);
 
   const settle = async (client: PoolClient) => {
     const { rows: [pending] } = await client.query<Operation & { now: Date }>(`
@@ -307,7 +381,7 @@ export async function processNext(pool: Pool, protection: Protection, openRouter
       const uncertain = outcome.error_code === 'provider_outcome_unknown';
       const code = uncertain ? 'provider_acceptance_unknown' : outcome.error_code;
       await completeAttempt(client, pending, code, outcome.providerRequestId);
-      if (code === 'provider_rate_limited' && !outcome.possiblyBillable &&
+      if (code === 'provider_rate_limited' && !outcome.possiblyBillable && !pending.event_count &&
           outcome.retryAfterMs !== undefined && pending.attempt_count < maxProviderAttempts) {
         const backoff = 500 * 2 ** (pending.attempt_count - 1) + Math.floor(Math.random() * 250);
         const delay = Math.max(backoff, outcome.retryAfterMs);
@@ -325,6 +399,8 @@ export async function processNext(pool: Pool, protection: Protection, openRouter
       const usage = outcome.usage ?? reservedUsage(pending);
       if (pending.now >= pending.deadline_at) {
         await finish(client, pending, 'failed', failure('deadline_exceeded', usage));
+      } else if (!validOutput(outcome.content) || Buffer.byteLength(outcome.content) > maxOutputBytes) {
+        await finish(client, pending, 'failed', failure('invalid_provider_output', usage));
       } else {
         const { content, finish_reason } = outcome;
         await finish(client, pending, 'succeeded', { ...usage, content, finish_reason, error_code: null });
@@ -372,4 +448,8 @@ export async function expireRetainedData(pool: Pool) {
     WHERE c.operation_id = o.id AND o.terminal_at IS NOT NULL AND o.dedup_expires_at <= clock_timestamp()
   `);
   await pool.query('DELETE FROM prism_routing_cache WHERE expires_at <= clock_timestamp()');
+  await pool.query(`
+    DELETE FROM prism_operation_events e USING prism_operations o
+    WHERE e.operation_id = o.id AND o.terminal_at + interval '1 hour' <= clock_timestamp()
+  `);
 }

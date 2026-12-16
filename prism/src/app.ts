@@ -7,6 +7,7 @@ import { transaction } from './db.js';
 import { ApiError } from './errors.js';
 import { type requestProtection, validateGeneration } from './generation.js';
 import { cancel, describe, findOperation, readResult, readUsage, submit } from './operations.js';
+import { eventHandler } from './stream-events.js';
 
 function retryAfter(nextAttempt: Date | null) {
   return String(nextAttempt ? Math.max(1, Math.ceil((nextAttempt.getTime() - Date.now()) / 1_000)) : 1);
@@ -19,7 +20,7 @@ export function createApp(pool?: Pool, protection?: ReturnType<typeof requestPro
   app.get('/ready', async (_request, response) => {
     if (pool && protection) {
       try {
-        await pool.query('SELECT operation_id FROM prism_accounted_usage LIMIT 0');
+        await pool.query('SELECT operation_id FROM prism_operation_events LIMIT 0');
         response.json({ status: 'ready' });
         return;
       } catch {
@@ -86,6 +87,7 @@ export function createApp(pool?: Pool, protection?: ReturnType<typeof requestPro
 
     app.get('/v1/operations/:operation_id', operationHandler('status'));
     app.get('/v1/operations/:operation_id/result', operationHandler('result'));
+    app.get('/v1/operations/:operation_id/events', eventHandler(database));
     app.post('/v1/operations/:operation_id/cancel', operationHandler('cancel'));
     app.get('/v1/usage', async (request, response) => {
       const outcome = await transaction(pool, async (client) => {
