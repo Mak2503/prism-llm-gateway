@@ -65,7 +65,13 @@ Omit `model` to let Prism route simple tasks to `google/gemini-2.5-flash-lite` a
 
 For a single user message up to 4 KB, the worker checks for an exact routing decision, then uses an OpenRouter embedding to look for similar prompts. On a cache miss, it asks Gemini Flash-Lite to classify the task. Each user's cache stores encrypted embeddings and model choices for 24 hours. Only the model choice is reused. The `routing.source` field indicates the classifier, cache, or local rules that selected the model. Local rules handle larger prompts, conversations, and unavailable routing calls. Embedding and classification calls use the OpenRouter key's spending allowance. The API reports generation tokens in `usage`.
 
-An attempt with an uncertain outcome settles with estimated usage. Canceling a live job after dispatch stops local delivery and records estimated usage for the in-flight request.
+### Recover a live request
+
+If the submission response is lost, resubmit with the original idempotency key and payload to recover the same operation. When OpenRouter returns an HTTP `429` before generation, Prism can make one retry within the original deadline. During the wait, status is `retry_wait` and includes `next_attempt_at`. The result endpoint responds with `202` and `Retry-After` while the job is pending.
+
+A worker can take over an expired routing claim before generation starts. A request with uncertain provider acceptance ends as `indeterminate` with estimated usage. For example, a connection timeout after dispatch can leave the upstream outcome unknown. Keep the original operation ID for investigation. Canceling a live job after dispatch stops local delivery and records estimated usage for the in-flight request.
+
+When an estimated operation has an OpenRouter generation ID, the worker looks up its provider-reported token counts. Confirmed counts update `/v1/usage` and what Prism counts against the token quota. The original `/result` keeps the usage snapshot returned at completion. Metadata can take time to appear, so the worker makes up to four lookup attempts. A job with no provider ID or no confirmed counts keeps its estimate.
 
 To return to fixture-only mode, run `docker compose up --wait` with the base configuration.
 

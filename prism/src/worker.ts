@@ -2,6 +2,7 @@ import type { Pool } from 'pg';
 import type { requestProtection } from './generation.js';
 import type { configuredOpenRouter } from './openrouter.js';
 import { expireRetainedData, processNext } from './operations.js';
+import { reconcileNextUsage } from './reconciliation.js';
 
 const pollInterval = 250;
 const maxRetryDelay = 30_000;
@@ -10,6 +11,7 @@ export function startWorker(pool: Pool, protection: ReturnType<typeof requestPro
   let timer: NodeJS.Timeout | undefined;
   let activeWork: Promise<void>;
   let nextCleanup = 0;
+  let nextReconciliation = 0;
   let delay = pollInterval;
   let stopping = false;
 
@@ -24,6 +26,11 @@ export function startWorker(pool: Pool, protection: ReturnType<typeof requestPro
         }
         stage = 'generation processing';
         await processNext(pool, protection, openRouter?.generate, openRouter?.embed);
+        if (openRouter && !stopping && Date.now() >= nextReconciliation) {
+          stage = 'provider usage reconciliation';
+          await reconcileNextUsage(pool, openRouter.lookupUsage);
+          nextReconciliation = Date.now() + 1_000;
+        }
         delay = pollInterval;
       } catch (error) {
         delay = delay === pollInterval ? 1_000 : Math.min(delay * 2, maxRetryDelay);

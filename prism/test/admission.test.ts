@@ -8,8 +8,9 @@ import { createApp } from '../src/app.js';
 import { connect } from '../src/db.js';
 import { requestProtection } from '../src/generation.js';
 import { complexModel, fastModel } from '../src/models.js';
-import { openRouterAdapter } from '../src/openrouter.js';
+import { openRouterAdapter, openRouterUsageLookup } from '../src/openrouter.js';
 import { expireRetainedData, processNext } from '../src/operations.js';
+import { reconcileNextUsage } from '../src/reconciliation.js';
 
 test('M1 local gateway shares admission and key state across replicas', async (t) => {
   const testDatabase = process.env.PRISM_TEST_DATABASE_URL;
@@ -49,8 +50,8 @@ test('M1 local gateway shares admission and key state across replicas', async (t
   const ctl = (...args: string[]) => JSON.parse(execFileSync(process.execPath, ['--import', 'tsx', 'src/ctl.ts', ...args], {
     env: { ...process.env, DATABASE_URL: databaseUrl.href }, encoding: 'utf8',
   }));
-  assert.deepEqual(ctl('migrate'), { version: 4 });
-  assert.deepEqual(ctl('migrate'), { version: 4 });
+  assert.deepEqual(ctl('migrate'), { version: 6 });
+  assert.deepEqual(ctl('migrate'), { version: 6 });
   if (appDatabase) {
     await assert.rejects(databasePools[0].query('UPDATE prism_api_keys SET revoked_at = NULL WHERE false'), { code: '42501' });
     await assert.rejects(databasePools[1].query('SELECT * FROM prism_key_events'), { code: '42501' });
@@ -162,8 +163,8 @@ test('M1 local gateway shares admission and key state across replicas', async (t
   urls.push(`http://127.0.0.1:${liveAddress.port}`);
   const liveKey = ctl('issue-key', anotherTenant, outsider, 'generate,read,usage').api_key;
   const liveRequest = { messages: [{ role: 'user', content: 'A synthetic prompt' }], model: 'openai/gpt-4.1-mini', max_output_tokens: 8 };
-  function submitLive(replica: number, key: string, input = liveRequest) {
-    return request(replica, '/v1/generations', liveKey, {
+  function submitLive(replica: number, key: string, input = liveRequest, apiKey = liveKey) {
+    return request(replica, '/v1/generations', apiKey, {
       method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': key },
       body: JSON.stringify(input),
     });
@@ -200,7 +201,8 @@ test('M1 local gateway shares admission and key state across replicas', async (t
   await schemaAdmin.query('UPDATE prism_operations SET provider_started_at = now(), deadline_at = now() WHERE id = $1', [expired.id]);
   assert.equal(await processNext(databasePools[0], protection, adapter), true);
   const expiredResult = await (await request(2, expired.links.result, liveKey)).json();
-  assert.equal(expiredResult.error.code, 'provider_outcome_unknown');
+  assert.equal(expiredResult.status, 'indeterminate');
+  assert.equal(expiredResult.error.code, 'provider_acceptance_unknown');
   assert.deepEqual(expiredResult.usage, { input_tokens: 30, output_tokens: 8, estimated: true });
   assert.equal(calls, 1);
 
@@ -254,4 +256,139 @@ test('M1 local gateway shares admission and key state across replicas', async (t
   const stale = await runRouted('Debug a crash in a queue worker');
   assert.equal(stale.routing.source, 'classifier');
   assert.deepEqual({ embeddings, classifications, generations }, { embeddings: 5, classifications: 3, generations: 6 });
+
+  const recoveryUser = ctl('create-principal', tenant, 'Recovery evaluator', 'user').principal_id;
+  const recoveryKey = ctl('issue-key', tenant, recoveryUser, 'generate,read,cancel,usage').api_key;
+  const recoveryIdempotencyKey = randomUUID();
+  const recoverable = await (await submitLive(2, recoveryIdempotencyKey, liveRequest, recoveryKey)).json();
+  let recoveryCalls = 0;
+  const recoveryAdapter = openRouterAdapter('test-key', async () => {
+    recoveryCalls++;
+    if (recoveryCalls === 1) return new Response(null, { status: 429, headers: { 'Retry-After': '2' } });
+    const connection = t.mock.method(databasePools[0], 'connect', async () => {
+      connection.mock.restore();
+      throw Object.assign(new Error('Simulated connection lost during settlement'), { code: '08006' });
+    });
+    return Response.json({ id: 'gen-recovered', choices: [{ message: { content: 'Recovered' }, finish_reason: 'stop' }] });
+  });
+  assert.equal(await processNext(databasePools[0], protection, recoveryAdapter), true);
+  const waiting = await request(2, recoverable.links.result, recoveryKey);
+  assert.equal(waiting.status, 202);
+  assert.equal(waiting.headers.get('retry-after'), '2');
+  const waitingBody = await waiting.json();
+  assert.equal(waitingBody.status, 'retry_wait');
+  const replayed = await (await submitLive(2, recoveryIdempotencyKey, liveRequest, recoveryKey)).json();
+  assert.equal(replayed.id, recoverable.id);
+  assert.equal(replayed.next_attempt_at, waitingBody.next_attempt_at);
+  assert.equal(await processNext(databasePools[1], protection, recoveryAdapter), false);
+  await schemaAdmin.query('UPDATE prism_operations SET next_attempt_at = now() WHERE id = $1', [recoverable.id]);
+  assert.equal(await processNext(databasePools[0], protection, recoveryAdapter), true);
+  assert.equal((await (await request(2, recoverable.links.result, recoveryKey)).json()).content, 'Recovered');
+  assert.equal(await processNext(databasePools[1], protection, recoveryAdapter), false);
+  assert.equal(recoveryCalls, 2);
+  const { rows: attempts } = await schemaAdmin.query(`
+    SELECT outcome, provider_request_id FROM prism_provider_attempts WHERE operation_id = $1 ORDER BY attempt_no
+  `, [recoverable.id]);
+  assert.deepEqual(attempts, [
+    { outcome: 'provider_rate_limited', provider_request_id: null },
+    { outcome: 'succeeded', provider_request_id: 'gen-recovered' },
+  ]);
+
+  const timedOut = await (await submitLive(2, randomUUID(), liveRequest, recoveryKey)).json();
+  let timedOutCalls = 0;
+  const timedOutAdapter = openRouterAdapter('test-key', async () => {
+    timedOutCalls++;
+    throw new Error('Simulated timeout after the provider may have accepted');
+  });
+  assert.equal(await processNext(databasePools[0], protection, timedOutAdapter), true);
+  assert.equal(await processNext(databasePools[1], protection, timedOutAdapter), false);
+  const unknown = await (await request(2, timedOut.links.result, recoveryKey)).json();
+  assert.equal(unknown.status, 'indeterminate');
+  assert.equal(unknown.error.code, 'provider_acceptance_unknown');
+  assert.equal(unknown.usage.estimated, true);
+  assert.equal(timedOutCalls, 1);
+
+  await setTimeout(1_050);
+  const rateLimited = await (await submitLive(2, randomUUID(), liveRequest, recoveryKey)).json();
+  const rateLimitAdapter = openRouterAdapter('test-key', async () => new Response(null, { status: 429 }));
+  assert.equal(await processNext(databasePools[0], protection, rateLimitAdapter), true);
+  await schemaAdmin.query('UPDATE prism_operations SET next_attempt_at = now() WHERE id = $1', [rateLimited.id]);
+  assert.equal(await processNext(databasePools[1], protection, rateLimitAdapter), true);
+  assert.equal(await processNext(databasePools[0], protection, rateLimitAdapter), false);
+  const rejectedResult = await (await request(2, rateLimited.links.result, recoveryKey)).json();
+  assert.equal(rejectedResult.status, 'failed');
+  assert.equal(rejectedResult.error.code, 'provider_rate_limited');
+
+  const recoverRouting = await (await generate(2, recoveryKey, randomUUID(), 'Debug an expired claim')).json();
+  let recoveryGenerations = 0;
+  const recoveredRouteAdapter = openRouterAdapter('test-key', async () => {
+    recoveryGenerations++;
+    return Response.json({ choices: [{ message: { content: 'Recovered route' }, finish_reason: 'stop' }] });
+  });
+  assert.equal(await processNext(databasePools[0], protection, recoveredRouteAdapter, async () => {
+    await schemaAdmin.query('UPDATE prism_operations SET routing_lease_until = now() WHERE id = $1', [recoverRouting.id]);
+    await processNext(databasePools[1], protection, recoveredRouteAdapter, async () => {
+      throw new Error('A replacement routing worker must skip auxiliary provider calls');
+    });
+    return undefined;
+  }), true);
+  const recoveredRoute = await (await request(2, recoverRouting.links.result, recoveryKey)).json();
+  assert.equal(recoveredRoute.content, 'Recovered route');
+  assert.equal(recoveredRoute.routing.source, 'rules');
+  assert.equal(recoveryGenerations, 1);
+
+  await setTimeout(1_050);
+  const canceledLive = await (await submitLive(2, randomUUID(), liveRequest, recoveryKey)).json();
+  const canceledAdapter = openRouterAdapter('test-key', async () => {
+    const cancellation = await request(2, canceledLive.links.cancel, recoveryKey, { method: 'POST' });
+    assert.equal((await cancellation.json()).status, 'canceled');
+    return Response.json({ id: 'gen-after-cancellation', choices: [{ message: { content: 'Late result' }, finish_reason: 'stop' }] });
+  });
+  assert.equal(await processNext(databasePools[0], protection, canceledAdapter), true);
+  const canceledResult = await (await request(2, canceledLive.links.result, recoveryKey)).json();
+  assert.equal(canceledResult.status, 'canceled');
+  assert.equal(canceledResult.content, '');
+  const { rows: [canceledAttempt] } = await schemaAdmin.query(`
+    SELECT outcome, provider_request_id FROM prism_provider_attempts WHERE operation_id = $1
+  `, [canceledLive.id]);
+  assert.deepEqual(canceledAttempt, { outcome: 'canceled_while_in_flight', provider_request_id: 'gen-after-cancellation' });
+
+  const originalResult = await (await request(2, recoverable.links.result, recoveryKey)).json();
+  assert.equal(originalResult.usage.estimated, true);
+  const usageBefore = await (await request(2, '/v1/usage', recoveryKey)).json();
+  const { rows: queuedLookups } = await schemaAdmin.query('SELECT operation_id FROM prism_usage_reconciliation ORDER BY lookup_after');
+  assert.deepEqual(queuedLookups.map(({ operation_id }) => operation_id), [recoverable.id, canceledLive.id]);
+  const metadata = (id: string, inputTokens: number, outputTokens: number) => Response.json({
+    data: { id, native_tokens_prompt: inputTokens, native_tokens_completion: outputTokens },
+  });
+  const lookup = openRouterUsageLookup('test-key', async (resource, options) => {
+    const url = new URL(String(resource));
+    assert.equal(url.origin + url.pathname, 'https://openrouter.ai/api/v1/generation');
+    assert.equal(options?.method ?? 'GET', 'GET');
+    const id = url.searchParams.get('id');
+    if (id === 'gen-after-cancellation') return metadata(id, 2, 0);
+    assert.equal(id, 'gen-recovered');
+    return new Response(null, { status: 404, headers: { 'Retry-After': '20' } });
+  });
+  assert.equal(await reconcileNextUsage(databasePools[0], lookup), true);
+  assert.equal(await reconcileNextUsage(databasePools[1], lookup), true);
+  assert.equal(await reconcileNextUsage(databasePools[0], lookup), false);
+  const { rows: [scheduled] } = await schemaAdmin.query(`
+    SELECT lookup_after > clock_timestamp() + interval '10 seconds' AS deferred FROM prism_usage_reconciliation WHERE operation_id = $1
+  `, [recoverable.id]);
+  assert.equal(scheduled.deferred, true);
+
+  await schemaAdmin.query('UPDATE prism_usage_reconciliation SET lookup_after = now() WHERE operation_id = $1', [recoverable.id]);
+  assert.equal(await reconcileNextUsage(databasePools[0], async (id) => {
+    await schemaAdmin.query('UPDATE prism_usage_reconciliation SET lookup_after = now() WHERE operation_id = $1', [recoverable.id]);
+    const replacement = openRouterUsageLookup('test-key', async () => metadata(id, 6, 1));
+    assert.equal(await reconcileNextUsage(databasePools[1], replacement), true);
+    return { status: 'confirmed', inputTokens: 99, outputTokens: 99 };
+  }), true);
+  assert.equal(await reconcileNextUsage(databasePools[0], lookup), false);
+  const usageAfter = await (await request(2, '/v1/usage', recoveryKey)).json();
+  assert.equal(usageAfter.input_tokens, usageBefore.input_tokens - originalResult.usage.input_tokens - canceledResult.usage.input_tokens + 8);
+  assert.equal(usageAfter.output_tokens, usageBefore.output_tokens - originalResult.usage.output_tokens - canceledResult.usage.output_tokens + 1);
+  assert.deepEqual(await (await request(2, recoverable.links.result, recoveryKey)).json(), originalResult);
+  assert.deepEqual(await (await request(2, canceledLive.links.result, recoveryKey)).json(), canceledResult);
 });

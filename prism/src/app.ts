@@ -8,6 +8,10 @@ import { ApiError } from './errors.js';
 import { type requestProtection, validateGeneration } from './generation.js';
 import { cancel, describe, findOperation, readResult, readUsage, submit } from './operations.js';
 
+function retryAfter(nextAttempt: Date | null) {
+  return String(nextAttempt ? Math.max(1, Math.ceil((nextAttempt.getTime() - Date.now()) / 1_000)) : 1);
+}
+
 export function createApp(pool?: Pool, protection?: ReturnType<typeof requestProtection>, live = false) {
   const app = express();
   app.disable('x-powered-by');
@@ -15,7 +19,7 @@ export function createApp(pool?: Pool, protection?: ReturnType<typeof requestPro
   app.get('/ready', async (_request, response) => {
     if (pool && protection) {
       try {
-        await pool.query('SELECT routing_started_at FROM prism_operations LIMIT 0');
+        await pool.query('SELECT operation_id FROM prism_accounted_usage LIMIT 0');
         response.json({ status: 'ready' });
         return;
       } catch {
@@ -48,7 +52,7 @@ export function createApp(pool?: Pool, protection?: ReturnType<typeof requestPro
         return submit(client, owner, key.toLowerCase(), validateGeneration(request.body), protection, live);
       });
       const body = describe(operation);
-      if (!operation.terminal_at) response.set({ Location: body.links.self, 'Retry-After': '1' });
+      if (!operation.terminal_at) response.set({ Location: body.links.self, 'Retry-After': retryAfter(operation.next_attempt_at) });
       response.status(operation.terminal_at ? 200 : 202).json(body);
     });
 
@@ -66,14 +70,16 @@ export function createApp(pool?: Pool, protection?: ReturnType<typeof requestPro
           if (isCancel) return { status: 200, body: describe(await cancel(client, operation)) };
           if (action === 'status') return { status: 200, body: describe(operation) };
           try {
-            return { status: operation.terminal_at ? 200 : 202, body: await readResult(client, operation) };
+            return { status: operation.terminal_at ? 200 : 202, body: await readResult(client, operation), nextAttempt: operation.next_attempt_at };
           } catch (error) {
             if (error instanceof ApiError) return error;
             throw error;
           }
         });
         if (outcome instanceof ApiError) throw outcome;
-        if (outcome.status === 202) response.set({ Location: `/v1/operations/${request.params.operation_id}`, 'Retry-After': '1' });
+        if (outcome.status === 202) response.set({
+          Location: `/v1/operations/${request.params.operation_id}`, 'Retry-After': retryAfter(outcome.nextAttempt ?? null),
+        });
         response.status(outcome.status).json(outcome.body);
       };
     }

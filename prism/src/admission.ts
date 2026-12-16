@@ -32,8 +32,8 @@ export async function checkAdmission(
       (count(o.id) FILTER (WHERE o.accepted_at > instant - interval '1 second'))::int AS burst,
       (count(o.id) FILTER (WHERE o.accepted_at >= day_start))::int AS daily,
       (count(o.id) FILTER (WHERE o.terminal_at IS NULL))::int AS concurrency,
-      coalesce(sum(coalesce(u.input_tokens + u.output_tokens, o.reserved_tokens))
-        FILTER (WHERE o.accepted_at >= day_start), 0)::int AS tokens,
+      coalesce(sum(coalesce(u.input_tokens::bigint + u.output_tokens, o.reserved_tokens))
+        FILTER (WHERE o.accepted_at >= day_start), 0)::float8 AS tokens,
       min(o.accepted_at + interval '1 minute') FILTER (WHERE o.accepted_at > instant - interval '1 minute') AS minute_reset,
       min(o.accepted_at + interval '1 second') FILTER (WHERE o.accepted_at > instant - interval '1 second') AS burst_reset
     FROM windows
@@ -45,7 +45,7 @@ export async function checkAdmission(
       WHEN 'model' THEN o.model = $5
       WHEN 'provider' THEN o.provider = $6
       WHEN 'global' THEN true END
-    LEFT JOIN prism_usage u ON u.operation_id = o.id
+    LEFT JOIN prism_accounted_usage u ON u.operation_id = o.id
     GROUP BY scope
   `, [now, applicableLimits.map(({ name }) => name), identity.tenant_id, identity.principal_id, route.model, route.provider]);
 

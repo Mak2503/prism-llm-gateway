@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { setTimeout } from 'node:timers/promises';
 import type { Pool, PoolClient } from 'pg';
 import { checkAdmission, lockAdmission } from './admission.js';
 import type { Identity } from './auth.js';
@@ -7,12 +8,13 @@ import { ApiError } from './errors.js';
 import { prepareGeneration, type requestProtection, type validateGeneration } from './generation.js';
 import { fixture } from './models.js';
 import type { EmbeddingAdapter, GenerationAdapter } from './openrouter.js';
+import { queueUsageReconciliation } from './reconciliation.js';
 import { routePrompt } from './routing.js';
 
 type Protection = ReturnType<typeof requestProtection>;
 type Operation = Identity & {
   id: string;
-  status: 'accepted' | 'succeeded' | 'canceled' | 'failed';
+  status: 'accepted' | 'succeeded' | 'canceled' | 'failed' | 'indeterminate';
   model: string;
   provider: string;
   deadline_at: Date;
@@ -23,6 +25,9 @@ type Operation = Identity & {
   reserved_tokens: number;
   auto_route: boolean;
   routing_source: string | null;
+  routing_started_at: Date | null;
+  next_attempt_at: Date | null;
+  attempt_count: number;
 };
 
 type Usage = { input_tokens: number; output_tokens: number; estimated: boolean };
@@ -30,6 +35,8 @@ type Result = { content: string; finish_reason: string; error_code: string | nul
 
 const hour = 3_600_000;
 const resultRetention = 24 * hour;
+const maxProviderAttempts = 2;
+const maxProviderTimeout = 15_000;
 
 function expiresAt(operation: Operation) {
   return operation.terminal_at ? new Date(operation.terminal_at.getTime() + resultRetention) : null;
@@ -39,7 +46,8 @@ export function describe(operation: Operation) {
   const path = `/v1/operations/${operation.id}`;
   return {
     id: operation.id,
-    status: operation.status,
+    status: !operation.terminal_at && operation.next_attempt_at ? 'retry_wait' : operation.status,
+    ...(operation.next_attempt_at ? { next_attempt_at: operation.next_attempt_at } : {}),
     deadline_at: operation.deadline_at,
     dedup_expires_at: operation.dedup_expires_at,
     result_expires_at: expiresAt(operation),
@@ -126,13 +134,16 @@ export async function readResult(client: PoolClient, operation: Operation) {
   };
 }
 
-async function finish(client: PoolClient, operation: Operation, status: 'succeeded' | 'canceled' | 'failed', result: Result) {
+async function finish(client: PoolClient, operation: Operation, status: Exclude<Operation['status'], 'accepted'>, result: Result) {
   const { rows: [completed] } = await client.query<Operation>(`
-    UPDATE prism_operations SET status = $2, terminal_at = clock_timestamp() WHERE id = $1 AND terminal_at IS NULL
+    UPDATE prism_operations SET status = $2, terminal_at = clock_timestamp(),
+      next_attempt_at = NULL, routing_lease_id = NULL, routing_lease_until = NULL
+    WHERE id = $1 AND terminal_at IS NULL
     RETURNING *
   `, [operation.id, status]);
   if (!completed) throw new Error('Expected a pending operation while writing its outcome.');
   await client.query('INSERT INTO prism_usage VALUES ($1, $2, $3, $4)', [operation.id, result.input_tokens, result.output_tokens, result.estimated]);
+  if (result.estimated && operation.provider === 'openrouter') await queueUsageReconciliation(client, operation.id);
   await client.query('INSERT INTO prism_results VALUES ($1, $2, $3, $4)', [operation.id, result.content, result.finish_reason, result.error_code]);
   await client.query('DELETE FROM prism_outbox WHERE operation_id = $1', [operation.id]);
   return completed;
@@ -152,9 +163,30 @@ function failure(error_code: string, usage: Usage = noUsage): Result {
   return { ...usage, content: '', finish_reason: 'error', error_code };
 }
 
+async function beginAttempt(client: PoolClient, operation: Operation, model = operation.model, source = operation.routing_source) {
+  const { rows: [{ attempt_count }] } = await client.query<{ attempt_count: number }>(`
+    UPDATE prism_operations SET model = $2, routing_source = $3, provider_started_at = clock_timestamp(),
+      attempt_count = attempt_count + 1, next_attempt_at = NULL, routing_lease_id = NULL, routing_lease_until = NULL
+    WHERE id = $1 RETURNING attempt_count
+  `, [operation.id, model, source]);
+  await client.query(`
+    INSERT INTO prism_provider_attempts (operation_id, attempt_no, model, provider)
+    VALUES ($1, $2, $3, $4)
+  `, [operation.id, attempt_count, model, operation.provider]);
+  return { model, number: attempt_count };
+}
+
+async function completeAttempt(client: PoolClient, operation: Operation, outcome: string, providerRequestId?: string) {
+  await client.query(`
+    UPDATE prism_provider_attempts SET finished_at = clock_timestamp(), outcome = $3, provider_request_id = $4
+    WHERE operation_id = $1 AND attempt_no = $2 AND finished_at IS NULL
+  `, [operation.id, operation.attempt_count, outcome, providerRequestId ?? null]);
+}
+
 export async function cancel(client: PoolClient, operation: Operation) {
   if (operation.terminal_at) return operation;
   const usage = operation.provider_started_at ? reservedUsage(operation) : noUsage;
+  if (operation.provider_started_at) await completeAttempt(client, operation, 'canceled_while_in_flight');
   return finish(client, operation, 'canceled', { ...usage, error_code: null, content: '', finish_reason: 'canceled' });
 }
 
@@ -164,16 +196,22 @@ export async function processNext(pool: Pool, protection: Protection, openRouter
       SELECT o.*, b.request_snapshot, clock_timestamp() >= o.deadline_at AS expired
       FROM prism_outbox b JOIN prism_operations o ON o.id = b.operation_id
       WHERE o.terminal_at IS NULL AND (
-        (o.provider_started_at IS NULL AND o.routing_started_at IS NULL) OR o.deadline_at <= clock_timestamp()
+        o.deadline_at <= clock_timestamp() OR (
+          o.provider_started_at IS NULL
+          AND (o.routing_lease_until IS NULL OR o.routing_lease_until <= clock_timestamp())
+          AND (o.next_attempt_at IS NULL OR o.next_attempt_at <= clock_timestamp())
+        )
       )
       ORDER BY o.accepted_at, o.id LIMIT 1 FOR UPDATE OF o SKIP LOCKED
     `);
     if (!operation) return false;
     if (operation.expired) {
-      const result = operation.provider_started_at
-        ? failure('provider_outcome_unknown', reservedUsage(operation))
-        : failure('deadline_exceeded');
-      await finish(client, operation, 'failed', result);
+      if (operation.provider_started_at) {
+        await completeAttempt(client, operation, 'provider_acceptance_unknown');
+        await finish(client, operation, 'indeterminate', failure('provider_acceptance_unknown', reservedUsage(operation)));
+      } else {
+        await finish(client, operation, 'failed', failure('deadline_exceeded'));
+      }
       return true;
     }
 
@@ -183,13 +221,16 @@ export async function processNext(pool: Pool, protection: Protection, openRouter
         await finish(client, operation, 'failed', failure('provider_unavailable'));
         return true;
       }
-      // Commit intent before starting external work. Expired claims settle without redispatch.
-      if (operation.auto_route) {
-        await client.query('UPDATE prism_operations SET routing_started_at = clock_timestamp() WHERE id = $1', [operation.id]);
-      } else {
-        await client.query('UPDATE prism_operations SET provider_started_at = clock_timestamp() WHERE id = $1', [operation.id]);
+      if (operation.auto_route && !operation.routing_source) {
+        const routingLease = randomUUID();
+        await client.query(`
+          UPDATE prism_operations SET routing_started_at = clock_timestamp(), routing_lease_id = $2,
+            routing_lease_until = least(deadline_at, clock_timestamp() + interval '15 seconds')
+          WHERE id = $1
+        `, [operation.id, routingLease]);
+        return { operation, input, generate: openRouter, attempt: { model: operation.model, number: 0, routingLease } };
       }
-      return { operation, input, generate: openRouter };
+      return { operation, input, generate: openRouter, attempt: { ...await beginAttempt(client, operation), routingLease: null } };
     }
 
     const fixtureText = 'Prism fixture response.';
@@ -203,15 +244,18 @@ export async function processNext(pool: Pool, protection: Protection, openRouter
   if (typeof work === 'boolean') return work;
 
   const { operation, input, generate } = work;
-  if (operation.auto_route) {
-    const routingBudget = operation.deadline_at.getTime() - Date.now() > 10_000;
+  let { attempt } = work;
+  if (attempt.routingLease) {
+    // A previous routing worker may have made auxiliary calls. Recover with local rules and fence its dispatch.
+    const routingBudget = !operation.routing_started_at && operation.deadline_at.getTime() - Date.now() > 10_000;
     const decision = await routePrompt(pool, operation, input, protection, generate, routingBudget ? embed : undefined);
-    const model = await transaction(pool, async (client) => {
+    const claimed = await transaction(pool, async (client) => {
       await lockAdmission(client);
       const { rows: [pending] } = await client.query<Operation & { now: Date }>(`
         SELECT *, clock_timestamp() AS now FROM prism_operations
-        WHERE id = $1 AND terminal_at IS NULL FOR UPDATE
-      `, [operation.id]);
+        WHERE id = $1 AND terminal_at IS NULL AND routing_lease_id = $2 AND routing_lease_until > clock_timestamp()
+        FOR UPDATE
+      `, [operation.id, attempt.routingLease]);
       if (!pending) return;
       if (pending.now >= pending.deadline_at) {
         await finish(client, pending, 'failed', failure('deadline_exceeded'));
@@ -229,40 +273,76 @@ export async function processNext(pool: Pool, protection: Protection, openRouter
           source = 'model_limit_fallback';
         }
       }
-      await client.query(`
-        UPDATE prism_operations SET model = $2, routing_source = $3, provider_started_at = clock_timestamp() WHERE id = $1
-      `, [operation.id, selected, source]);
-      return selected;
+      return beginAttempt(client, pending, selected, source);
     });
-    if (!model) return true;
-    input.model = model;
+    if (!claimed) return true;
+    attempt = { ...claimed, routingLease: null };
   }
 
+  input.model = attempt.model;
   const remaining = operation.deadline_at.getTime() - Date.now();
-  const outcome = remaining > 0 ? await generate(input, Math.min(remaining, 15_000)) : undefined;
+  const outcome = remaining > 0 ? await generate(input, Math.min(remaining, maxProviderTimeout)) : undefined;
 
-  await transaction(pool, async (client) => {
-    const { rows: [pending] } = await client.query<Operation & { expired: boolean }>(`
-      SELECT *, clock_timestamp() >= deadline_at AS expired FROM prism_operations
-      WHERE id = $1 AND terminal_at IS NULL FOR UPDATE
-    `, [operation.id]);
+  const settle = async (client: PoolClient) => {
+    const { rows: [pending] } = await client.query<Operation & { now: Date }>(`
+      SELECT *, clock_timestamp() AS now FROM prism_operations
+      WHERE id = $1 AND attempt_count = $2 AND provider_started_at IS NOT NULL FOR UPDATE
+    `, [operation.id, attempt.number]);
     if (!pending) return;
+    if (pending.terminal_at) {
+      if (outcome?.providerRequestId) {
+        await client.query(`
+          UPDATE prism_provider_attempts SET provider_request_id = $3
+          WHERE operation_id = $1 AND attempt_no = $2 AND provider_request_id IS NULL
+        `, [operation.id, attempt.number, outcome.providerRequestId]);
+        await queueUsageReconciliation(client, operation.id);
+      }
+      return;
+    }
 
     if (!outcome) {
+      await completeAttempt(client, pending, 'deadline_exceeded');
       await finish(client, pending, 'failed', failure('deadline_exceeded'));
     } else if ('error_code' in outcome) {
+      const uncertain = outcome.error_code === 'provider_outcome_unknown';
+      const code = uncertain ? 'provider_acceptance_unknown' : outcome.error_code;
+      await completeAttempt(client, pending, code, outcome.providerRequestId);
+      if (code === 'provider_rate_limited' && !outcome.possiblyBillable &&
+          outcome.retryAfterMs !== undefined && pending.attempt_count < maxProviderAttempts) {
+        const backoff = 500 * 2 ** (pending.attempt_count - 1) + Math.floor(Math.random() * 250);
+        const delay = Math.max(backoff, outcome.retryAfterMs);
+        if (delay < pending.deadline_at.getTime() - pending.now.getTime()) {
+          await client.query(`
+            UPDATE prism_operations SET provider_started_at = NULL, next_attempt_at = $2 WHERE id = $1
+          `, [operation.id, new Date(pending.now.getTime() + delay)]);
+          return;
+        }
+      }
       const usage = outcome.usage ?? (outcome.possiblyBillable ? reservedUsage(pending) : noUsage);
-      await finish(client, pending, 'failed', failure(outcome.error_code, usage));
+      await finish(client, pending, uncertain ? 'indeterminate' : 'failed', failure(code, usage));
     } else {
+      await completeAttempt(client, pending, 'succeeded', outcome.providerRequestId);
       const usage = outcome.usage ?? reservedUsage(pending);
-      if (pending.expired) {
+      if (pending.now >= pending.deadline_at) {
         await finish(client, pending, 'failed', failure('deadline_exceeded', usage));
       } else {
         const { content, finish_reason } = outcome;
         await finish(client, pending, 'succeeded', { ...usage, content, finish_reason, error_code: null });
       }
     }
-  });
+  };
+  for (const delay of [0, 250, 750]) {
+    if (delay) await setTimeout(delay);
+    try {
+      await transaction(pool, settle);
+      break;
+    } catch (error) {
+      const code = (error as { code?: unknown } | null)?.code;
+      const disconnected = error instanceof Error && error.message === 'Connection terminated unexpectedly';
+      const transient = disconnected || (typeof code === 'string' && /^(08[A-Z0-9]{3}|40001|40P01|57P0[123]|ECONNRESET|ECONNREFUSED|ETIMEDOUT)$/.test(code));
+      if (!transient || delay === 750) throw error;
+    }
+  }
   return true;
 }
 
@@ -270,12 +350,12 @@ export async function readUsage(client: PoolClient, owner: Identity) {
   const { rows: [usage] } = await client.query(`
     SELECT count(o.id)::int AS accepted_operations,
       count(u.operation_id)::int AS settled_operations,
-      coalesce(sum(u.input_tokens), 0)::int AS input_tokens,
-      coalesce(sum(u.output_tokens), 0)::int AS output_tokens,
+      coalesce(sum(u.input_tokens), 0)::float8 AS input_tokens,
+      coalesce(sum(u.output_tokens), 0)::float8 AS output_tokens,
       coalesce(bool_or(u.estimated), false) AS estimated,
       coalesce(sum(o.reserved_tokens) FILTER (WHERE o.terminal_at IS NULL), 0)::int AS reserved_tokens,
       (now() AT TIME ZONE 'UTC')::date::text AS utc_date
-    FROM prism_operations o LEFT JOIN prism_usage u ON u.operation_id = o.id
+    FROM prism_operations o LEFT JOIN prism_accounted_usage u ON u.operation_id = o.id
     WHERE (o.tenant_id, o.principal_id) = ($1, $2)
       AND o.accepted_at >= date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
   `, [owner.tenant_id, owner.principal_id]);
