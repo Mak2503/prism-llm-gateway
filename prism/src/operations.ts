@@ -8,6 +8,7 @@ import { ApiError } from './errors.js';
 import { appendEvents, eventRetention, maxDeltaEvents, maxOutputBytes, textEvents, validOutput } from './events.js';
 import { prepareGeneration, type requestProtection, type validateGeneration } from './generation.js';
 import { fixture } from './models.js';
+import { checkModeration, containsSensitiveData, tail, type ModerationError, type ModerationPolicy, type Moderator } from './moderation.js';
 import type { EmbeddingAdapter, GenerationAdapter, StreamAdapter } from './openrouter.js';
 import { queueUsageReconciliation } from './reconciliation.js';
 import { routePrompt } from './routing.js';
@@ -30,6 +31,7 @@ type Operation = Identity & {
   next_attempt_at: Date | null;
   attempt_count: number;
   event_count: number;
+  moderated_policy: ModerationPolicy | null;
 };
 
 type Usage = { input_tokens: number; output_tokens: number; estimated: boolean };
@@ -210,6 +212,7 @@ export async function cancel(client: PoolClient, operation: Operation) {
 
 async function streamGeneration(
   pool: Pool, operationId: string, attempt: number, input: ReturnType<Protection['decrypt']>, timeout: number, stream: StreamAdapter,
+  guard: { moderate: Moderator; policy: ModerationPolicy; deadline: Date } | undefined,
 ) {
   const controller = new AbortController();
   let providerIdSaved = false;
@@ -228,7 +231,7 @@ async function streamGeneration(
     }
   })();
   try {
-    return await stream(input, timeout, controller.signal, async (text, providerRequestId) => {
+    async function persist(text: string, providerRequestId?: string) {
       const bytes = Buffer.byteLength(text);
       if (!validOutput(text) || writtenBytes + bytes > maxOutputBytes) return false;
       const events = textEvents(text);
@@ -254,18 +257,68 @@ async function streamGeneration(
         controller.abort();
       }
       return saved;
+    }
+
+    if (!guard) return await stream(input, timeout, controller.signal, persist);
+    const { moderate, policy, deadline } = guard;
+    const windowLimit = 768;
+    const lookahead = 128;
+    let moderationError: ModerationError | undefined;
+    let checks = 0;
+    let checkedTail = '';
+    let buffered = '';
+    let receivedBytes = 0;
+
+    async function release(text: string, providerRequestId?: string) {
+      if (controller.signal.aborted) return false;
+      if (++checks > 12) moderationError = 'moderation_unavailable';
+      else moderationError = await checkModeration(moderate, policy, input, deadline, checkedTail + text);
+      if (moderationError || controller.signal.aborted) {
+        controller.abort();
+        return false;
+      }
+      checkedTail = tail(checkedTail + text, 512);
+      return persist(text, providerRequestId);
+    }
+
+    const result = await stream(input, timeout, controller.signal, async (text, providerRequestId) => {
+      receivedBytes += Buffer.byteLength(text);
+      if (receivedBytes > maxOutputBytes || !validOutput(text)) return false;
+      buffered += text;
+      // Look past the release boundary so a recognizable credential cannot be split across two windows.
+      if (containsSensitiveData(policy, checkedTail + buffered)) {
+        moderationError = 'policy_blocked';
+        controller.abort();
+        return false;
+      }
+      while (buffered.length >= windowLimit + lookahead) {
+        const size = /[\uD800-\uDBFF]/.test(buffered[windowLimit - 1]) ? windowLimit - 1 : windowLimit;
+        if (!await release(buffered.slice(0, size), providerRequestId)) return false;
+        buffered = buffered.slice(size);
+      }
+      return true;
     });
+    if ('content' in result && buffered && !moderationError && !controller.signal.aborted) {
+      await release(buffered, result.providerRequestId);
+    }
+    if (moderationError) {
+      return { error_code: moderationError, providerRequestId: result.providerRequestId, usage: result.usage, possiblyBillable: true };
+    }
+    return 'content' in result ? { ...result, content: '' } : result;
   } finally {
     controller.abort();
     await monitor;
   }
 }
 
-export async function processNext(pool: Pool, protection: Protection, openRouter?: GenerationAdapter, embed?: EmbeddingAdapter, stream?: StreamAdapter) {
+export async function processNext(
+  pool: Pool, protection: Protection, openRouter?: GenerationAdapter, embed?: EmbeddingAdapter, stream?: StreamAdapter, moderate?: Moderator,
+) {
   const work = await transaction(pool, async (client) => {
-    const { rows: [operation] } = await client.query<Operation & { request_snapshot: Buffer; expired: boolean }>(`
-      SELECT o.*, b.request_snapshot, clock_timestamp() >= o.deadline_at AS expired
+    const { rows: [operation] } = await client.query<Operation & { request_snapshot: Buffer; expired: boolean; moderation_policy: ModerationPolicy }>(`
+      SELECT o.*, b.request_snapshot, t.moderation_policy, clock_timestamp() >= o.deadline_at AS expired
       FROM prism_outbox b JOIN prism_operations o ON o.id = b.operation_id
+      JOIN prism_tenants t ON t.id = o.tenant_id
       WHERE o.terminal_at IS NULL AND (
         o.deadline_at <= clock_timestamp() OR (
           o.provider_started_at IS NULL
@@ -292,11 +345,12 @@ export async function processNext(pool: Pool, protection: Protection, openRouter
         await finish(client, operation, 'failed', failure('provider_unavailable'));
         return true;
       }
-      if (operation.auto_route && !operation.routing_source) {
+      const needsModeration = moderate && operation.moderated_policy !== operation.moderation_policy;
+      if (needsModeration || (operation.auto_route && !operation.routing_source)) {
         const routingLease = randomUUID();
         await client.query(`
           UPDATE prism_operations SET routing_started_at = clock_timestamp(), routing_lease_id = $2,
-            routing_lease_until = least(deadline_at, clock_timestamp() + interval '15 seconds')
+            routing_lease_until = least(deadline_at, clock_timestamp() + interval '25 seconds')
           WHERE id = $1
         `, [operation.id, routingLease]);
         return { operation, input, generate: openRouter, attempt: { model: operation.model, number: 0, routingLease } };
@@ -317,9 +371,28 @@ export async function processNext(pool: Pool, protection: Protection, openRouter
   const { operation, input, generate } = work;
   let { attempt } = work;
   if (attempt.routingLease) {
+    if (moderate && operation.moderated_policy !== operation.moderation_policy) {
+      const guardError = await checkModeration(moderate, operation.moderation_policy, input, operation.deadline_at);
+      const approved = await transaction(pool, async (client) => {
+        const { rows: [pending] } = await client.query<Operation>(`
+          SELECT * FROM prism_operations WHERE id = $1 AND terminal_at IS NULL
+            AND routing_lease_id = $2 AND routing_lease_until > clock_timestamp() FOR UPDATE
+        `, [operation.id, attempt.routingLease]);
+        if (!pending) return false;
+        if (guardError) {
+          await finish(client, pending, 'failed', failure(guardError));
+          return false;
+        }
+        await client.query('UPDATE prism_operations SET moderated_policy = $2 WHERE id = $1', [operation.id, operation.moderation_policy]);
+        return true;
+      });
+      if (!approved) return true;
+    }
     // A previous routing worker may have made auxiliary calls. Recover with local rules and fence its dispatch.
     const routingBudget = !operation.routing_started_at && operation.deadline_at.getTime() - Date.now() > 10_000;
-    const decision = await routePrompt(pool, operation, input, protection, generate, routingBudget ? embed : undefined);
+    const decision = operation.auto_route && !operation.routing_source
+      ? await routePrompt(pool, operation, input, protection, generate, routingBudget ? embed : undefined)
+      : { model: operation.model, source: operation.routing_source };
     const claimed = await transaction(pool, async (client) => {
       await lockAdmission(client);
       const { rows: [pending] } = await client.query<Operation & { now: Date }>(`
@@ -334,7 +407,7 @@ export async function processNext(pool: Pool, protection: Protection, openRouter
       }
 
       let selected: string = decision.model;
-      let source: string = decision.source;
+      let source = decision.source;
       if (selected !== pending.model) {
         try {
           await checkAdmission(client, pending, pending.reserved_tokens, pending.now, { model: selected, provider: pending.provider }, true);
@@ -352,10 +425,18 @@ export async function processNext(pool: Pool, protection: Protection, openRouter
 
   input.model = attempt.model;
   const remaining = operation.deadline_at.getTime() - Date.now();
-  const timeout = Math.min(remaining, maxProviderTimeout);
-  const outcome = timeout <= 0 ? undefined : stream
-    ? await streamGeneration(pool, operation.id, attempt.number, input, timeout, stream)
+  const timeout = Math.min(remaining, moderate && stream ? 45_000 : maxProviderTimeout);
+  const guard = moderate ? { moderate, policy: operation.moderation_policy, deadline: operation.deadline_at } : undefined;
+  let outcome = timeout <= 0 ? undefined : stream
+    ? await streamGeneration(pool, operation.id, attempt.number, input, timeout, stream, guard)
     : await generate(input, timeout);
+  if (moderate && !stream && outcome && 'content' in outcome && outcome.content &&
+      validOutput(outcome.content) && Buffer.byteLength(outcome.content) <= maxOutputBytes) {
+    const guardError = await checkModeration(moderate, operation.moderation_policy, input, operation.deadline_at, outcome.content);
+    if (guardError) outcome = {
+      error_code: guardError, providerRequestId: outcome.providerRequestId, usage: outcome.usage, possiblyBillable: true,
+    };
+  }
 
   const settle = async (client: PoolClient) => {
     const { rows: [pending] } = await client.query<Operation & { now: Date }>(`

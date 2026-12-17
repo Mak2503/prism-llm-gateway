@@ -20,7 +20,7 @@ export function createApp(pool?: Pool, protection?: ReturnType<typeof requestPro
   app.get('/ready', async (_request, response) => {
     if (pool && protection) {
       try {
-        await pool.query('SELECT operation_id FROM prism_operation_events LIMIT 0');
+        await pool.query('SELECT moderated_policy FROM prism_operations LIMIT 0');
         response.json({ status: 'ready' });
         return;
       } catch {

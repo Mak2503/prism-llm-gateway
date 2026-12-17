@@ -2,6 +2,7 @@ import { createCipheriv, createDecipheriv, createHmac, randomBytes } from 'node:
 import { readFileSync } from 'node:fs';
 import type { Identity } from './auth.js';
 import { ApiError } from './errors.js';
+import { validOutput } from './events.js';
 import { selectModel } from './models.js';
 
 type Message = { role: 'system' | 'user' | 'assistant'; content: string };
@@ -39,7 +40,7 @@ export function validateGeneration(input: unknown): Generation {
     if (!record(message) || Object.keys(message).length !== 2) invalid('Each message needs a role and text content.');
     const { role, content } = message;
     if (role !== 'system' && role !== 'user' && role !== 'assistant') invalid('Invalid message role.');
-    if (typeof content !== 'string' || !content.length) invalid('Messages need nonempty text content.');
+    if (typeof content !== 'string' || !content.length || !validOutput(content)) invalid('Messages need nonempty, valid text content.');
     return { role, content };
   });
   if (!normalized.some(({ role }) => role === 'user')) invalid('Provide at least one user message.');

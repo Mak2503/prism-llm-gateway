@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { maxDeltaEvents, maxOutputBytes, validOutput } from './events.js';
 import type { PreparedGeneration } from './generation.js';
+import { modelModerator } from './moderation.js';
 
 type Completion = {
   id?: unknown;
@@ -236,8 +237,9 @@ export function configuredOpenRouter() {
   if (!path) return;
   const key = readFileSync(path, 'utf8').trim();
   if (!key || /\s/.test(key)) throw new Error('OPENROUTER_API_KEY_FILE must contain one API key.');
+  const generate = openRouterAdapter(key);
   return {
-    generate: openRouterAdapter(key), stream: openRouterStreamAdapter(key),
+    generate, moderate: modelModerator(generate), stream: openRouterStreamAdapter(key),
     embed: openRouterEmbedder(key), lookupUsage: openRouterUsageLookup(key),
   };
 }

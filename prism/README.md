@@ -63,7 +63,7 @@ curl -N "http://127.0.0.1:3000${PRISM_OPERATION_PATH}/events" \
 
 Append the `text` from each `delta` event in order. The final `terminal` event has the status, token usage, and any operation error. If the connection drops, repeat the request with `-H 'Last-Event-ID: 1'`, replacing `1` with the most recent event ID your client processed. Prism resumes the same job. An acknowledged terminal event returns `204`. Events expire one hour after completion and return `410` after that. Results stay available for 24 hours.
 
-In OpenRouter mode, Prism saves deltas as the provider sends them. A canceled or interrupted job can retain text sent before it stopped. Prism aborts the upstream HTTP stream when cancellation wins, and the usage lookup can reconcile tokens if the provider generation ID is known. Provider content-filter blocks and output-size and encoding checks apply to streaming. Each API process supports up to ten concurrent event streams and closes individual connections after 75 seconds.
+In OpenRouter mode, Prism saves each group of text chunks after moderation approves it. A canceled or interrupted job can retain text sent before it stopped. Prism aborts the upstream HTTP stream when cancellation wins, and the usage lookup can reconcile tokens if the provider generation ID is known. Provider content-filter blocks and output-size and encoding checks apply to streaming. Each API process supports up to ten concurrent event streams and closes individual connections after 75 seconds.
 
 ## Use OpenRouter locally
 
@@ -87,6 +87,16 @@ A worker can take over an expired routing claim before generation starts. A requ
 When an estimated operation has an OpenRouter generation ID, the worker looks up its provider-reported token counts. Confirmed counts update `/v1/usage` and what Prism counts against the token quota. The original `/result` keeps the usage snapshot returned at completion. Metadata can take time to appear, so the worker makes up to four lookup attempts. A job with no provider ID or no confirmed counts keeps its estimate.
 
 To return to fixture-only mode, run `docker compose up --wait` with the base configuration.
+
+### Moderation policies
+
+Live requests use Llama Guard 4 through OpenRouter. Prism checks prompts before sending them to the model router or generator. It checks bounded groups of output before saving or streaming them. A rejected check ends the job with `policy_blocked`. A failed check ends it with `moderation_unavailable`. Any previously approved text stays available. Moderation calls use the OpenRouter key's spending allowance. The API reports generation tokens in `usage`.
+
+The default `standard` tenant policy also blocks recognized private-key headers and Prism and OpenRouter key formats locally, before sending that text to the moderator. The `strict` tenant policy additionally blocks recognizable email addresses and formatted US Social Security numbers. Both policies apply to input and output, and policy changes are recorded without storing the prompt or reply in the audit table. Use synthetic text for local testing.
+
+```sh
+docker compose run --rm migrate node dist/ctl.js set-moderation-policy '<tenant UUID>' strict
+```
 
 ## Verify
 

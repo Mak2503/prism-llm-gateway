@@ -8,6 +8,7 @@ import { createApp } from '../src/app.js';
 import { connect } from '../src/db.js';
 import { requestProtection } from '../src/generation.js';
 import { complexModel, fastModel } from '../src/models.js';
+import { modelModerator, moderationModel } from '../src/moderation.js';
 import { openRouterAdapter, openRouterStreamAdapter, openRouterUsageLookup } from '../src/openrouter.js';
 import { expireRetainedData, processNext } from '../src/operations.js';
 import { reconcileNextUsage } from '../src/reconciliation.js';
@@ -50,8 +51,8 @@ test('M1 local gateway shares admission and key state across replicas', async (t
   const ctl = (...args: string[]) => JSON.parse(execFileSync(process.execPath, ['--import', 'tsx', 'src/ctl.ts', ...args], {
     env: { ...process.env, DATABASE_URL: databaseUrl.href }, encoding: 'utf8',
   }));
-  assert.deepEqual(ctl('migrate'), { version: 7 });
-  assert.deepEqual(ctl('migrate'), { version: 7 });
+  assert.deepEqual(ctl('migrate'), { version: 8 });
+  assert.deepEqual(ctl('migrate'), { version: 8 });
   if (appDatabase) {
     await assert.rejects(databasePools[0].query('UPDATE prism_api_keys SET revoked_at = NULL WHERE false'), { code: '42501' });
     await assert.rejects(databasePools[1].query('SELECT * FROM prism_key_events'), { code: '42501' });
@@ -518,4 +519,85 @@ test('M1 local gateway shares admission and key state across replicas', async (t
   assert.equal(connectionError.kind, 'connection_error');
   assert.equal(connectionError.payload.error.code, 'unauthorized');
   assert.equal(await processNext(databasePools[0], protection), true);
+
+  const verdicts = ['unsafe\nS1, S2', 'safe', 'I think it is safe'];
+  const testModerator = modelModerator(openRouterAdapter('test-key', async (_url, options) => {
+    assert.equal(JSON.parse(String(options?.body)).model, moderationModel);
+    return Response.json({ choices: [{ message: { content: verdicts.shift() }, finish_reason: 'stop' }] });
+  }));
+  const synthetic = [{ role: 'user' as const, content: 'Synthetic moderation fixture' }];
+  assert.equal(await testModerator(synthetic, 1_000), 'block');
+  assert.equal(await testModerator(synthetic, 1_000), 'allow');
+  assert.equal(await testModerator(synthetic, 1_000), 'unavailable');
+
+  const guardUser = ctl('create-principal', anotherTenant, 'Moderation evaluator', 'user').principal_id;
+  const guardKey = ctl('issue-key', anotherTenant, guardUser, 'generate,read').api_key;
+  const blockedInput = await (await generate(2, guardKey, randomUUID(), 'Synthetic blocked input')).json();
+  let dispatched = 0;
+  const unexpectedGeneration = async () => {
+    dispatched++;
+    throw new Error('A denied request must not reach generation');
+  };
+  const unexpectedEmbedding = async () => {
+    dispatched++;
+    throw new Error('A denied request must not reach embedding');
+  };
+  assert.equal(await processNext(databasePools[0], protection, unexpectedGeneration, unexpectedEmbedding, undefined, async () => 'block'), true);
+  const denied = await (await request(2, blockedInput.links.result, guardKey)).json();
+  assert.equal(denied.error.code, 'policy_blocked');
+  assert.deepEqual(denied.usage, { input_tokens: 0, output_tokens: 0, estimated: false });
+  assert.deepEqual(readFrames(await (await request(2, blockedInput.links.events, guardKey)).text()).map(({ kind }) => kind), ['terminal']);
+  const unavailable = await (await submitLive(2, randomUUID(), liveRequest, guardKey)).json();
+  assert.equal(await processNext(databasePools[0], protection, unexpectedGeneration, undefined, undefined, async () => 'unavailable'), true);
+  assert.equal((await (await request(2, unavailable.links.result, guardKey)).json()).error.code, 'moderation_unavailable');
+  assert.equal(dispatched, 0);
+
+  assert.deepEqual(ctl('set-moderation-policy', anotherTenant, 'strict'), { tenant_id: anotherTenant, moderation_policy: 'strict', changed: true });
+  assert.equal(ctl('set-moderation-policy', anotherTenant, 'strict').changed, false);
+  const { rows: audit } = await schemaAdmin.query('SELECT previous_policy, policy FROM prism_moderation_policy_events WHERE tenant_id = $1', [anotherTenant]);
+  assert.deepEqual(audit, [{ previous_policy: 'standard', policy: 'strict' }]);
+  if (appDatabase) {
+    await assert.rejects(databasePools[0].query('UPDATE prism_tenants SET moderation_policy = moderation_policy WHERE false'), { code: '42501' });
+  }
+
+  await setTimeout(1_050);
+  const sensitive = await (await generate(2, guardKey, randomUUID(), 'Synthetic address: person@example.test')).json();
+  let inspected = 0;
+  assert.equal(await processNext(databasePools[0], protection, unexpectedGeneration, undefined, undefined, async () => {
+    inspected++;
+    return 'allow';
+  }), true);
+  assert.equal(inspected, 0);
+  assert.equal((await (await request(2, sensitive.links.result, guardKey)).json()).error.code, 'policy_blocked');
+
+  const guardedStream = await (await submitLive(2, randomUUID(), liveRequest, guardKey)).json();
+  const safeText = 'A'.repeat(768);
+  const heldText = 'A'.repeat(128);
+  const rejectedText = 'Synthetic rejected output';
+  const guardedAdapter = async (_input, _timeout, _signal, emit) => {
+    assert.equal(inspected, 1); // Input approval occurred before provider dispatch.
+    assert.equal(await emit(safeText + heldText, 'gen-moderated'), true);
+    assert.equal(await emit(rejectedText, 'gen-moderated'), true);
+    return { content: safeText + heldText + rejectedText, finish_reason: 'stop' as const, providerRequestId: 'gen-moderated' };
+  };
+  assert.equal(await processNext(databasePools[0], protection, unexpectedGeneration, undefined, guardedAdapter, async (messages) => {
+    inspected++;
+    const last = messages.at(-1)!;
+    if (last.role === 'user') return 'allow';
+    const { rows: [visible] } = await schemaAdmin.query('SELECT event_count FROM prism_operations WHERE id = $1', [guardedStream.id]);
+    if (last.content.endsWith(rejectedText)) {
+      assert.equal(visible.event_count, 2);
+      return 'block';
+    }
+    assert.equal(visible.event_count, 0);
+    return 'allow';
+  }), true);
+  assert.equal(inspected, 3);
+  assert.equal(dispatched, 0);
+  const guardedResult = await (await request(2, guardedStream.links.result, guardKey)).json();
+  assert.equal(guardedResult.content, safeText);
+  assert.equal(guardedResult.error.code, 'policy_blocked');
+  const guardedFrames = readFrames(await (await request(2, guardedStream.links.events, guardKey)).text());
+  assert.equal(guardedFrames.filter(({ kind }) => kind === 'delta').map(({ payload }) => payload.text).join(''), safeText);
+  assert.equal(guardedFrames.at(-1).payload.error.code, 'policy_blocked');
 });

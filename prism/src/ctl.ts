@@ -51,6 +51,22 @@ async function run() {
           `, [tenant_id, principal_id, name(second), third]);
           return { tenant_id, principal_id };
         }
+        case 'set-moderation-policy': {
+          const tenant_id = id(first);
+          if (second !== 'standard' && second !== 'strict') throw new Error('Choose standard or strict.');
+          const { rows: [tenant] } = await client.query<{ moderation_policy: string }>(`
+            SELECT moderation_policy FROM prism_tenants WHERE id = $1 FOR UPDATE
+          `, [tenant_id]);
+          if (!tenant) throw new Error('Tenant not found.');
+          const changed = tenant.moderation_policy !== second;
+          if (changed) {
+            await client.query('UPDATE prism_tenants SET moderation_policy = $2 WHERE id = $1', [tenant_id, second]);
+            await client.query(`
+              INSERT INTO prism_moderation_policy_events (tenant_id, previous_policy, policy) VALUES ($1, $2, $3)
+            `, [tenant_id, tenant.moderation_policy, second]);
+          }
+          return { tenant_id, moderation_policy: second, changed };
+        }
         case 'issue-key': {
           const permissions = third?.split(',') ?? [];
           if (!permissions.length || !permissions.every((scope): scope is Scope => scopes.includes(scope as Scope))) {
@@ -78,7 +94,7 @@ async function run() {
           return { key_id: keyId, revoked: Boolean(rowCount) };
         }
         default:
-          throw new Error('Choose migrate, create-tenant, create-principal, issue-key, rotate-key, or revoke-key.');
+          throw new Error('Choose migrate, create-tenant, create-principal, set-moderation-policy, issue-key, rotate-key, or revoke-key.');
       }
     });
   } finally {
@@ -91,6 +107,7 @@ if (!command || command === '--help' || command === '-h') {
   migrate
   create-tenant <name>
   create-principal <tenant-id> <name> <user|service_account>
+  set-moderation-policy <tenant-id> <standard|strict>
   issue-key <tenant-id> <principal-id> <comma-separated scopes>
   rotate-key <key-id>
   revoke-key <key-id>`);
