@@ -21,7 +21,7 @@ If you already use `PRISM_DATA_KEY`, put that same value in `secrets/prism_data_
 docker compose up --build --wait
 ```
 
-The private `secrets/` directory protects the files on the host. Compose mounts the Prism data key only in the API and worker. When running Prism outside Compose, you can provide `PRISM_DATA_KEY` directly or set `PRISM_DATA_KEY_FILE` to a key file. The file takes precedence when both variables are set.
+The private `secrets/` directory protects the files on the host. Compose mounts the Prism data key in the API, worker, and migration service. When running Prism outside Compose, you can provide `PRISM_DATA_KEY` directly or set `PRISM_DATA_KEY_FILE` to a key file. The file takes precedence when both variables are set.
 
 The API defaults to `127.0.0.1:3000` and PostgreSQL to `127.0.0.1:5434` for host access. Containers reach PostgreSQL at `db:5432`. Use `docker compose ps` to check the stack and `docker compose down` to stop it while preserving the database volume.
 
@@ -98,10 +98,21 @@ The default `standard` tenant policy also blocks recognized private-key headers 
 docker compose run --rm migrate node dist/ctl.js set-moderation-policy '<tenant UUID>' strict
 ```
 
+## Upgrade stored results and events
+
+Migration 9 encrypts saved answer text and event payloads with the existing Prism data key. It rewrites both PostgreSQL tables and preserves operation IDs, event IDs, and retention dates. Stop the API and worker before starting the updated stack so the old code releases its database connections before the rewrite.
+
+```sh
+docker compose stop api worker
+docker compose up --build --wait
+```
+
+For an OpenRouter deployment, use the OpenRouter startup command above in place of the second command. Keep the existing data key available when migrating or restoring the database. Backups, disk snapshots, and PostgreSQL WAL that captured the plaintext tables can still contain unencrypted content.
+
 ## Verify
 
 ```sh
 docker compose --profile verify run --rm --build verify
 ```
 
-The integration test creates and removes an isolated schema. It runs the CLI with the migration role and two HTTP gateway instances with the runtime role against the same PostgreSQL container. It checks ownership, admission, idempotency, key revocation, retries, usage reconciliation, and database role restrictions.
+The integration test creates and removes an isolated schema. It runs the CLI with the migration role and two HTTP gateway instances with the runtime role against the same PostgreSQL container. It checks ownership, admission, idempotency, key revocation, retries, usage reconciliation, encrypted result migration, and stream replay.

@@ -2,7 +2,7 @@ import { createCipheriv, createDecipheriv, createHmac, randomBytes } from 'node:
 import { readFileSync } from 'node:fs';
 import type { Identity } from './auth.js';
 import { ApiError } from './errors.js';
-import { validOutput } from './events.js';
+import { validOutput, type EventKind } from './events.js';
 import { selectModel } from './models.js';
 
 type Message = { role: 'system' | 'user' | 'assistant'; content: string };
@@ -86,17 +86,18 @@ export function requestProtection() {
   }
   const key = Buffer.from(configuredKey, 'hex');
   const fingerprintKey = createHmac('sha256', key).update('prism-fingerprint-v1').digest();
+  const outputKey = createHmac('sha256', key).update('prism-output-v1').digest();
 
-  function encrypt(context: string, payload: unknown) {
+  function encrypt(context: string, payload: unknown, encryptionKey = key) {
     const nonce = randomBytes(12);
-    const cipher = createCipheriv('aes-256-gcm', key, nonce);
+    const cipher = createCipheriv('aes-256-gcm', encryptionKey, nonce);
     cipher.setAAD(Buffer.from(context));
     const encrypted = Buffer.concat([cipher.update(JSON.stringify(payload), 'utf8'), cipher.final()]);
     return Buffer.concat([nonce, cipher.getAuthTag(), encrypted]);
   }
 
-  function decrypt(context: string, snapshot: Buffer) {
-    const decipher = createDecipheriv('aes-256-gcm', key, snapshot.subarray(0, 12));
+  function decrypt(context: string, snapshot: Buffer, encryptionKey = key) {
+    const decipher = createDecipheriv('aes-256-gcm', encryptionKey, snapshot.subarray(0, 12));
     decipher.setAAD(Buffer.from(context));
     decipher.setAuthTag(snapshot.subarray(12, 28));
     return JSON.parse(Buffer.concat([decipher.update(snapshot.subarray(28)), decipher.final()]).toString('utf8'));
@@ -118,6 +119,18 @@ export function requestProtection() {
     },
     decryptEmbedding(fingerprint: Buffer, snapshot: Buffer): number[] {
       return decrypt(`routing:${fingerprint.toString('hex')}`, snapshot);
+    },
+    encryptResult(operationId: string, content: string) {
+      return encrypt(`result:${operationId}`, content, outputKey);
+    },
+    decryptResult(operationId: string, ciphertext: Buffer): string {
+      return decrypt(`result:${operationId}`, ciphertext, outputKey);
+    },
+    encryptEvent(operationId: string, sequence: number, kind: EventKind, payload: object) {
+      return encrypt(`event:${operationId}:${sequence}:${kind}`, payload, outputKey);
+    },
+    decryptEvent(operationId: string, sequence: number, kind: EventKind, ciphertext: Buffer): object {
+      return decrypt(`event:${operationId}:${sequence}:${kind}`, ciphertext, outputKey);
     },
   };
 }

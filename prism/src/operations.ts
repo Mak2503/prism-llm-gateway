@@ -5,7 +5,7 @@ import { checkAdmission, lockAdmission } from './admission.js';
 import type { Identity } from './auth.js';
 import { transaction } from './db.js';
 import { ApiError } from './errors.js';
-import { appendEvents, eventRetention, maxDeltaEvents, maxOutputBytes, textEvents, validOutput } from './events.js';
+import { appendEvents, eventRetention, maxDeltaEvents, maxOutputBytes, textEvents, validOutput, type StoredEvent } from './events.js';
 import { prepareGeneration, type requestProtection, type validateGeneration } from './generation.js';
 import { fixture } from './models.js';
 import { checkModeration, containsSensitiveData, tail, type ModerationError, type ModerationPolicy, type Moderator } from './moderation.js';
@@ -117,19 +117,20 @@ function ensureResultRetained(operation: Operation, now: Date) {
   }
 }
 
-export async function readResult(client: PoolClient, operation: Operation) {
+export async function readResult(client: PoolClient, operation: Operation, protection: Protection) {
   if (!operation.terminal_at) return describe(operation);
-  const { rows: [result] } = await client.query<Result>(`
-    SELECT r.content, r.finish_reason, r.error_code, u.input_tokens, u.output_tokens, u.estimated
+  const { rows: [result] } = await client.query<Omit<Result, 'content'> & { content_ciphertext: Buffer }>(`
+    SELECT r.content_ciphertext, r.finish_reason, r.error_code, u.input_tokens, u.output_tokens, u.estimated
     FROM prism_results r JOIN prism_usage u USING (operation_id)
     WHERE r.operation_id = $1 AND clock_timestamp() < $2
   `, [operation.id, expiresAt(operation)]);
   if (!result) throw new ApiError(410, 'result_expired', 'The retained result has expired.', false, undefined, operation.id);
   const { finish_reason, usage, error, ...metadata } = terminalEvent(operation, result);
-  return { ...metadata, content: result.content, finish_reason, usage, error };
+  const content = protection.decryptResult(operation.id, result.content_ciphertext);
+  return { ...metadata, content, finish_reason, usage, error };
 }
 
-function terminalEvent(operation: Operation, result: Result) {
+function terminalEvent(operation: Operation, result: Omit<Result, 'content'>) {
   const { finish_reason, error_code, input_tokens, output_tokens, estimated } = result;
   return {
     operation_id: operation.id,
@@ -142,7 +143,7 @@ function terminalEvent(operation: Operation, result: Result) {
   };
 }
 
-async function finish(client: PoolClient, operation: Operation, status: Exclude<Operation['status'], 'accepted'>, result: Result) {
+async function finish(client: PoolClient, protection: Protection, operation: Operation, status: Exclude<Operation['status'], 'accepted'>, result: Result) {
   const { rows: [completed] } = await client.query<Operation>(`
     UPDATE prism_operations SET status = $2, terminal_at = clock_timestamp(),
       next_attempt_at = NULL, routing_lease_id = NULL, routing_lease_until = NULL
@@ -151,18 +152,24 @@ async function finish(client: PoolClient, operation: Operation, status: Exclude<
   `, [operation.id, status]);
   if (!completed) throw new Error('Expected a pending operation while writing its outcome.');
   if (completed.event_count) {
-    const { rows: [{ content }] } = await client.query<{ content: string }>(`
-      SELECT string_agg(payload->>'text', '' ORDER BY sequence) AS content FROM prism_operation_events
-      WHERE operation_id = $1 AND kind = 'delta'
+    const { rows } = await client.query<StoredEvent>(`
+      SELECT sequence, kind, payload_ciphertext FROM prism_operation_events
+      WHERE operation_id = $1 AND kind = 'delta' ORDER BY sequence
     `, [operation.id]);
+    const content = rows.map(({ sequence, kind, payload_ciphertext }) => {
+      const payload = protection.decryptEvent(operation.id, sequence, kind, payload_ciphertext) as { text: string };
+      return payload.text;
+    }).join('');
     result = { ...result, content };
   }
   await client.query('INSERT INTO prism_usage VALUES ($1, $2, $3, $4)', [operation.id, result.input_tokens, result.output_tokens, result.estimated]);
   if (result.estimated && operation.provider === 'openrouter') await queueUsageReconciliation(client, operation.id);
-  await client.query('INSERT INTO prism_results VALUES ($1, $2, $3, $4)', [operation.id, result.content, result.finish_reason, result.error_code]);
+  await client.query(`
+    INSERT INTO prism_results (operation_id, content_ciphertext, finish_reason, error_code) VALUES ($1, $2, $3, $4)
+  `, [operation.id, protection.encryptResult(operation.id, result.content), result.finish_reason, result.error_code]);
   const events = completed.event_count ? [] : textEvents(result.content);
   events.push({ kind: 'terminal', payload: terminalEvent(completed, result) });
-  await appendEvents(client, operation.id, events);
+  await appendEvents(client, operation.id, events, protection);
   completed.event_count += events.length;
   await client.query('DELETE FROM prism_outbox WHERE operation_id = $1', [operation.id]);
   return completed;
@@ -203,15 +210,15 @@ async function completeAttempt(client: PoolClient, operation: Operation, outcome
   `, [operation.id, operation.attempt_count, outcome, providerRequestId ?? null]);
 }
 
-export async function cancel(client: PoolClient, operation: Operation) {
+export async function cancel(client: PoolClient, operation: Operation, protection: Protection) {
   if (operation.terminal_at) return operation;
   const usage = operation.provider_started_at ? reservedUsage(operation) : noUsage;
   if (operation.provider_started_at) await completeAttempt(client, operation, 'canceled_while_in_flight');
-  return finish(client, operation, 'canceled', { ...usage, error_code: null, content: '', finish_reason: 'canceled' });
+  return finish(client, protection, operation, 'canceled', { ...usage, error_code: null, content: '', finish_reason: 'canceled' });
 }
 
 async function streamGeneration(
-  pool: Pool, operationId: string, attempt: number, input: ReturnType<Protection['decrypt']>, timeout: number, stream: StreamAdapter,
+  pool: Pool, protection: Protection, operationId: string, attempt: number, input: ReturnType<Protection['decrypt']>, timeout: number, stream: StreamAdapter,
   guard: { moderate: Moderator; policy: ModerationPolicy; deadline: Date } | undefined,
 ) {
   const controller = new AbortController();
@@ -247,7 +254,7 @@ async function streamGeneration(
             WHERE operation_id = $1 AND attempt_no = $2 AND provider_request_id IS NULL
           `, [operationId, attempt, providerRequestId]);
         }
-        await appendEvents(client, operationId, events);
+        await appendEvents(client, operationId, events, protection);
         return true;
       });
       if (saved) {
@@ -332,9 +339,9 @@ export async function processNext(
     if (operation.expired) {
       if (operation.provider_started_at) {
         await completeAttempt(client, operation, 'provider_acceptance_unknown');
-        await finish(client, operation, 'indeterminate', failure('provider_acceptance_unknown', reservedUsage(operation)));
+        await finish(client, protection, operation, 'indeterminate', failure('provider_acceptance_unknown', reservedUsage(operation)));
       } else {
-        await finish(client, operation, 'failed', failure('deadline_exceeded'));
+        await finish(client, protection, operation, 'failed', failure('deadline_exceeded'));
       }
       return true;
     }
@@ -342,7 +349,7 @@ export async function processNext(
     const input = protection.decrypt(operation.id, operation.request_snapshot);
     if (operation.provider !== fixture.provider) {
       if (operation.provider !== 'openrouter' || !openRouter) {
-        await finish(client, operation, 'failed', failure('provider_unavailable'));
+        await finish(client, protection, operation, 'failed', failure('provider_unavailable'));
         return true;
       }
       const needsModeration = moderate && operation.moderated_policy !== operation.moderation_policy;
@@ -360,7 +367,7 @@ export async function processNext(
 
     const fixtureText = 'Prism fixture response.';
     const content = fixtureText.slice(0, input.max_output_tokens);
-    await finish(client, operation, 'succeeded', {
+    await finish(client, protection, operation, 'succeeded', {
       input_tokens: operation.input_tokens, output_tokens: Buffer.byteLength(content), estimated: true,
       content, finish_reason: content === fixtureText ? 'stop' : 'length', error_code: null,
     });
@@ -380,7 +387,7 @@ export async function processNext(
         `, [operation.id, attempt.routingLease]);
         if (!pending) return false;
         if (guardError) {
-          await finish(client, pending, 'failed', failure(guardError));
+          await finish(client, protection, pending, 'failed', failure(guardError));
           return false;
         }
         await client.query('UPDATE prism_operations SET moderated_policy = $2 WHERE id = $1', [operation.id, operation.moderation_policy]);
@@ -402,7 +409,7 @@ export async function processNext(
       `, [operation.id, attempt.routingLease]);
       if (!pending) return;
       if (pending.now >= pending.deadline_at) {
-        await finish(client, pending, 'failed', failure('deadline_exceeded'));
+        await finish(client, protection, pending, 'failed', failure('deadline_exceeded'));
         return;
       }
 
@@ -428,7 +435,7 @@ export async function processNext(
   const timeout = Math.min(remaining, moderate && stream ? 45_000 : maxProviderTimeout);
   const guard = moderate ? { moderate, policy: operation.moderation_policy, deadline: operation.deadline_at } : undefined;
   let outcome = timeout <= 0 ? undefined : stream
-    ? await streamGeneration(pool, operation.id, attempt.number, input, timeout, stream, guard)
+    ? await streamGeneration(pool, protection, operation.id, attempt.number, input, timeout, stream, guard)
     : await generate(input, timeout);
   if (moderate && !stream && outcome && 'content' in outcome && outcome.content &&
       validOutput(outcome.content) && Buffer.byteLength(outcome.content) <= maxOutputBytes) {
@@ -457,7 +464,7 @@ export async function processNext(
 
     if (!outcome) {
       await completeAttempt(client, pending, 'deadline_exceeded');
-      await finish(client, pending, 'failed', failure('deadline_exceeded'));
+      await finish(client, protection, pending, 'failed', failure('deadline_exceeded'));
     } else if ('error_code' in outcome) {
       const uncertain = outcome.error_code === 'provider_outcome_unknown';
       const code = uncertain ? 'provider_acceptance_unknown' : outcome.error_code;
@@ -474,17 +481,17 @@ export async function processNext(
         }
       }
       const usage = outcome.usage ?? (outcome.possiblyBillable ? reservedUsage(pending) : noUsage);
-      await finish(client, pending, uncertain ? 'indeterminate' : 'failed', failure(code, usage));
+      await finish(client, protection, pending, uncertain ? 'indeterminate' : 'failed', failure(code, usage));
     } else {
       await completeAttempt(client, pending, 'succeeded', outcome.providerRequestId);
       const usage = outcome.usage ?? reservedUsage(pending);
       if (pending.now >= pending.deadline_at) {
-        await finish(client, pending, 'failed', failure('deadline_exceeded', usage));
+        await finish(client, protection, pending, 'failed', failure('deadline_exceeded', usage));
       } else if (!validOutput(outcome.content) || Buffer.byteLength(outcome.content) > maxOutputBytes) {
-        await finish(client, pending, 'failed', failure('invalid_provider_output', usage));
+        await finish(client, protection, pending, 'failed', failure('invalid_provider_output', usage));
       } else {
         const { content, finish_reason } = outcome;
-        await finish(client, pending, 'succeeded', { ...usage, content, finish_reason, error_code: null });
+        await finish(client, protection, pending, 'succeeded', { ...usage, content, finish_reason, error_code: null });
       }
     }
   };

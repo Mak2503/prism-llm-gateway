@@ -53,7 +53,8 @@ services:
     environment:
       DATABASE_URL: ${PRISM_MIGRATION_DATABASE_URL:-postgresql://prism_admin@db:5432/prism}
       DATABASE_PASSWORD_FILE: /run/secrets/postgres_password
-    secrets: [postgres_password]
+      PRISM_DATA_KEY_FILE: /run/secrets/prism_data_key
+    secrets: [postgres_password, prism_data_key]
     depends_on:
       db:
         condition: service_healthy

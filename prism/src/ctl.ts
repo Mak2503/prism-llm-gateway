@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { readdir, readFile } from 'node:fs/promises';
 import { issueKey, scopes, uuid, type Identity, type Scope } from './auth.js';
 import { connect, transaction } from './db.js';
+import { migrateOutputEncryption } from './migrate-output-encryption.js';
 
 const [command, first, second, third] = process.argv.slice(2);
 
@@ -32,6 +33,7 @@ async function run() {
             const version = Number(file.slice(0, 3));
             if (applied.has(version)) continue;
             await client.query(await readFile(new URL(file, directory), 'utf8'));
+            if (file === '009_encrypt_outputs.sql') await migrateOutputEncryption(client);
             await client.query('INSERT INTO prism_migrations VALUES ($1)', [version]);
             applied.add(version);
           }

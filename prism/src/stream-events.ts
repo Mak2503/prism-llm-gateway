@@ -7,9 +7,10 @@ import { authenticate, uuid } from './auth.js';
 import { transaction } from './db.js';
 import { ApiError } from './errors.js';
 import { eventRetention, type StoredEvent } from './events.js';
+import type { requestProtection } from './generation.js';
 import { findOperation } from './operations.js';
 
-export function eventHandler(pool: Pool) {
+export function eventHandler(pool: Pool, protection: ReturnType<typeof requestProtection>) {
   let openStreams = 0;
   return async (request: Request<{ operation_id: string }>, response: Response) => {
     const id = request.params.operation_id;
@@ -82,14 +83,15 @@ export function eventHandler(pool: Pool) {
           revalidateAt = Date.now() + 5_000;
         }
         const { rows } = await pool.query<StoredEvent>(`
-          SELECT e.sequence, e.kind, e.payload FROM prism_operation_events e JOIN prism_operations o ON o.id = e.operation_id
+          SELECT e.sequence, e.kind, e.payload_ciphertext FROM prism_operation_events e JOIN prism_operations o ON o.id = e.operation_id
           WHERE e.operation_id = $1 AND e.sequence > $2 AND (o.terminal_at IS NULL OR o.terminal_at + interval '1 hour' > clock_timestamp())
           ORDER BY e.sequence LIMIT 16
         `, [id, cursor]);
         for (const event of rows) {
           if (signal.aborted) break;
           if (event.sequence !== cursor + 1) throw new Error('Event sequence has a gap.');
-          await write(`id: ${event.sequence}\nevent: ${event.kind}\ndata: ${JSON.stringify(event.payload)}\n\n`);
+          const payload = protection.decryptEvent(operation.id, event.sequence, event.kind, event.payload_ciphertext);
+          await write(`id: ${event.sequence}\nevent: ${event.kind}\ndata: ${JSON.stringify(payload)}\n\n`);
           cursor = event.sequence;
           if (event.kind === 'terminal') return;
         }

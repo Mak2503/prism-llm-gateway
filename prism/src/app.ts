@@ -20,7 +20,9 @@ export function createApp(pool?: Pool, protection?: ReturnType<typeof requestPro
   app.get('/ready', async (_request, response) => {
     if (pool && protection) {
       try {
-        await pool.query('SELECT moderated_policy FROM prism_operations LIMIT 0');
+        await pool.query(`
+          SELECT r.content_ciphertext, e.payload_ciphertext FROM prism_results r CROSS JOIN prism_operation_events e LIMIT 0
+        `);
         response.json({ status: 'ready' });
         return;
       } catch {
@@ -57,7 +59,7 @@ export function createApp(pool?: Pool, protection?: ReturnType<typeof requestPro
       response.status(operation.terminal_at ? 200 : 202).json(body);
     });
 
-    function operationHandler(action: 'status' | 'result' | 'cancel') {
+    const operationHandler = (action: 'status' | 'result' | 'cancel') => {
       return async (request: Request<{ operation_id: string }>, response: express.Response) => {
         const isCancel = action === 'cancel';
         const scope = isCancel ? 'cancel' : 'read';
@@ -68,10 +70,10 @@ export function createApp(pool?: Pool, protection?: ReturnType<typeof requestPro
           const id = request.params.operation_id;
           const operation = uuid.test(id) ? await findOperation(client, owner, id, isCancel) : undefined;
           if (!operation) return new ApiError(404, 'not_found', 'Operation not found.');
-          if (isCancel) return { status: 200, body: describe(await cancel(client, operation)) };
+          if (isCancel) return { status: 200, body: describe(await cancel(client, operation, protection)) };
           if (action === 'status') return { status: 200, body: describe(operation) };
           try {
-            return { status: operation.terminal_at ? 200 : 202, body: await readResult(client, operation), nextAttempt: operation.next_attempt_at };
+            return { status: operation.terminal_at ? 200 : 202, body: await readResult(client, operation, protection), nextAttempt: operation.next_attempt_at };
           } catch (error) {
             if (error instanceof ApiError) return error;
             throw error;
@@ -83,11 +85,11 @@ export function createApp(pool?: Pool, protection?: ReturnType<typeof requestPro
         });
         response.status(outcome.status).json(outcome.body);
       };
-    }
+    };
 
     app.get('/v1/operations/:operation_id', operationHandler('status'));
     app.get('/v1/operations/:operation_id/result', operationHandler('result'));
-    app.get('/v1/operations/:operation_id/events', eventHandler(database));
+    app.get('/v1/operations/:operation_id/events', eventHandler(database, protection));
     app.post('/v1/operations/:operation_id/cancel', operationHandler('cancel'));
     app.get('/v1/usage', async (request, response) => {
       const outcome = await transaction(pool, async (client) => {

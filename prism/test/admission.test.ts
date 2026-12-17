@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
+import { readFile, readdir } from 'node:fs/promises';
 import { test } from 'node:test';
 import { setTimeout } from 'node:timers/promises';
 import { createApp } from '../src/app.js';
@@ -48,11 +49,56 @@ test('M1 local gateway shares admission and key state across replicas', async (t
   delete process.env.PRISM_DATA_KEY_FILE;
   process.env.PRISM_DATA_KEY = randomBytes(32).toString('hex');
   const protection = requestProtection();
+  const cliEnv = { ...process.env, DATABASE_URL: databaseUrl.href };
   const ctl = (...args: string[]) => JSON.parse(execFileSync(process.execPath, ['--import', 'tsx', 'src/ctl.ts', ...args], {
-    env: { ...process.env, DATABASE_URL: databaseUrl.href }, encoding: 'utf8',
+    env: cliEnv, encoding: 'utf8',
   }));
-  assert.deepEqual(ctl('migrate'), { version: 8 });
-  assert.deepEqual(ctl('migrate'), { version: 8 });
+  const migrations = new URL('../migrations/', import.meta.url);
+  await schemaAdmin.query('CREATE TABLE prism_migrations (version integer PRIMARY KEY)');
+  for (const file of (await readdir(migrations)).filter((name) => /^00[1-8]_/.test(name)).sort()) {
+    await schemaAdmin.query(await readFile(new URL(file, migrations), 'utf8'));
+    await schemaAdmin.query('INSERT INTO prism_migrations VALUES ($1)', [Number(file.slice(0, 3))]);
+  }
+  const legacyTenant = ctl('create-tenant', 'Migration test').tenant_id;
+  const legacyUser = ctl('create-principal', legacyTenant, 'Legacy reader', 'user').principal_id;
+  const legacyKey = ctl('issue-key', legacyTenant, legacyUser, 'read').api_key;
+  const legacyId = randomUUID();
+  const legacyText = 'Existing answer 🙂\nsecond line';
+  const legacyTerminal = {
+    operation_id: legacyId, status: 'succeeded', model: { id: 'prism-fixture', provider: 'fixture' },
+    finish_reason: 'stop', usage: { input_tokens: 4, output_tokens: 7, estimated: true }, error: null,
+  };
+  await schemaAdmin.query(`
+    INSERT INTO prism_operations (id, tenant_id, principal_id, model, provider, reserved_tokens, input_tokens,
+      accepted_at, deadline_at, dedup_expires_at, terminal_at, status, event_count)
+    VALUES ($1, $2, $3, 'prism-fixture', 'fixture', 16, 4, now() - interval '10 minutes', now() - interval '9 minutes',
+      now() + interval '7 days', now() - interval '9 minutes', 'succeeded', 2)
+  `, [legacyId, legacyTenant, legacyUser]);
+  await schemaAdmin.query('INSERT INTO prism_results VALUES ($1, $2, $3, NULL)', [legacyId, legacyText, 'stop']);
+  await schemaAdmin.query('INSERT INTO prism_usage VALUES ($1, 4, 7, true)', [legacyId]);
+  await schemaAdmin.query(`
+    INSERT INTO prism_operation_events VALUES ($1, 1, 'delta', $2), ($1, 2, 'terminal', $3)
+  `, [legacyId, { text: legacyText }, legacyTerminal]);
+
+  const invalidMigration = spawnSync(process.execPath, ['--import', 'tsx', 'src/ctl.ts', 'migrate'], {
+    env: { ...cliEnv, PRISM_DATA_KEY: 'invalid' }, encoding: 'utf8',
+  });
+  assert.equal(invalidMigration.status, 1);
+  assert.match(invalidMigration.stderr, /64-character hex key/);
+  assert.equal((await schemaAdmin.query('SELECT content FROM prism_results WHERE operation_id = $1', [legacyId])).rows[0].content, legacyText);
+  assert.deepEqual(ctl('migrate'), { version: 9 });
+  assert.deepEqual(ctl('migrate'), { version: 9 });
+  await assert.rejects(schemaAdmin.query('SELECT content FROM prism_results'), { code: '42703' });
+  await assert.rejects(schemaAdmin.query('SELECT payload FROM prism_operation_events'), { code: '42703' });
+  const { rows: [storedLegacy] } = await schemaAdmin.query(`
+    SELECT r.content_ciphertext, e.payload_ciphertext FROM prism_results r JOIN prism_operation_events e USING (operation_id)
+    WHERE r.operation_id = $1 AND e.sequence = 1
+  `, [legacyId]);
+  assert.equal(protection.decryptResult(legacyId, storedLegacy.content_ciphertext), legacyText);
+  assert.deepEqual(protection.decryptEvent(legacyId, 1, 'delta', storedLegacy.payload_ciphertext), { text: legacyText });
+  assert.throws(() => protection.decryptResult(randomUUID(), storedLegacy.content_ciphertext));
+  assert.throws(() => protection.decryptEvent(legacyId, 2, 'delta', storedLegacy.payload_ciphertext));
+  assert.throws(() => protection.decryptEvent(legacyId, 1, 'terminal', storedLegacy.payload_ciphertext));
   if (appDatabase) {
     await assert.rejects(databasePools[0].query('UPDATE prism_api_keys SET revoked_at = NULL WHERE false'), { code: '42501' });
     await assert.rejects(databasePools[1].query('SELECT * FROM prism_key_events'), { code: '42501' });
@@ -403,6 +449,16 @@ test('M1 local gateway shares admission and key state across replicas', async (t
       };
     });
   }
+
+  const legacyPath = `/v1/operations/${legacyId.toUpperCase()}`;
+  assert.deepEqual(await (await request(0, `${legacyPath}/result`, legacyKey)).json(), { ...legacyTerminal, content: legacyText });
+  assert.deepEqual(readFrames(await (await request(0, `${legacyPath}/events`, legacyKey)).text()), [
+    { id: 1, kind: 'delta', payload: { text: legacyText } },
+    { id: 2, kind: 'terminal', payload: legacyTerminal },
+  ]);
+  assert.deepEqual(readFrames(await (await request(0, `${legacyPath}/events`, legacyKey, {
+    headers: { 'Last-Event-ID': '1' },
+  })).text()), [{ id: 2, kind: 'terminal', payload: legacyTerminal }]);
 
   const fixtureEvents = await request(0, first.links.events, rotated.api_key);
   assert.equal(fixtureEvents.status, 410); // The earlier retention test aged this operation by 25 hours.
