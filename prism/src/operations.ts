@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout } from 'node:timers/promises';
 import type { Pool, PoolClient } from 'pg';
 import { checkAdmission, lockAdmission } from './admission.js';
@@ -32,6 +32,7 @@ type Operation = Identity & {
   attempt_count: number;
   event_count: number;
   moderated_policy: ModerationPolicy | null;
+  deleted_at: Date | null;
 };
 
 type Usage = { input_tokens: number; output_tokens: number; estimated: boolean };
@@ -80,6 +81,13 @@ export async function submit(
     return previous;
   }
 
+  const keyHash = createHash('sha256').update(key.toLowerCase()).digest();
+  const { rows: [deleted] } = await client.query<{ operation_id: string }>(`
+    SELECT operation_id FROM prism_deleted_operations WHERE (tenant_id, principal_id, idempotency_key_hash) = ($1, $2, $3)
+    ORDER BY deleted_at DESC, operation_id LIMIT 1
+  `, [identity.tenant_id, identity.principal_id, keyHash]);
+  if (deleted) throw deletedOperation(deleted.operation_id);
+
   const request = prepareGeneration(generation, live);
   await checkAdmission(client, identity, request.reservedTokens, now, request.route);
   if (previous) {
@@ -89,11 +97,11 @@ export async function submit(
   const { rows: [operation] } = await client.query<Operation>(`
     INSERT INTO prism_operations (
       id, tenant_id, principal_id, model, provider,
-      reserved_tokens, input_tokens, accepted_at, deadline_at, dedup_expires_at, auto_route, status
-    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'accepted') RETURNING *
+      reserved_tokens, input_tokens, accepted_at, deadline_at, dedup_expires_at, auto_route, idempotency_key_hash, status
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'accepted') RETURNING *
   `, [id, identity.tenant_id, identity.principal_id, request.route.model, request.route.provider,
     request.reservedTokens, request.inputTokens, now, new Date(now.getTime() + 60_000), new Date(now.getTime() + 7 * 24 * hour),
-    request.route.provider === 'openrouter' && generation.model === undefined]);
+    request.route.provider === 'openrouter' && generation.model === undefined, keyHash]);
   await client.query(`
     INSERT INTO prism_idempotency_claims (tenant_id, principal_id, idempotency_key, operation_id, fingerprint)
     VALUES ($1, $2, $3, $4, $5)
@@ -107,7 +115,17 @@ export async function findOperation(client: PoolClient, identity: Identity, id: 
     SELECT * FROM prism_operations WHERE (id, tenant_id, principal_id) = ($1, $2, $3)
     ${lock ? 'FOR UPDATE' : ''}
   `, [id, identity.tenant_id, identity.principal_id]);
+  if (!operation) {
+    const { rowCount } = await client.query(`
+      SELECT 1 FROM prism_deleted_operations WHERE (operation_id, tenant_id, principal_id) = ($1, $2, $3)
+    `, [id, identity.tenant_id, identity.principal_id]);
+    if (rowCount) throw deletedOperation(id);
+  }
   return operation;
+}
+
+export function deletedOperation(id: string) {
+  return new ApiError(410, 'operation_deleted', 'This operation was deleted.', false, undefined, id);
 }
 
 function ensureResultRetained(operation: Operation, now: Date) {

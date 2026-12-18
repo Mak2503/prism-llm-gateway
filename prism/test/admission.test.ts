@@ -86,8 +86,8 @@ test('M1 local gateway shares admission and key state across replicas', async (t
   assert.equal(invalidMigration.status, 1);
   assert.match(invalidMigration.stderr, /64-character hex key/);
   assert.equal((await schemaAdmin.query('SELECT content FROM prism_results WHERE operation_id = $1', [legacyId])).rows[0].content, legacyText);
-  assert.deepEqual(ctl('migrate'), { version: 9 });
-  assert.deepEqual(ctl('migrate'), { version: 9 });
+  assert.deepEqual(ctl('migrate'), { version: 10 });
+  assert.deepEqual(ctl('migrate'), { version: 10 });
   await assert.rejects(schemaAdmin.query('SELECT content FROM prism_results'), { code: '42703' });
   await assert.rejects(schemaAdmin.query('SELECT payload FROM prism_operation_events'), { code: '42703' });
   const { rows: [storedLegacy] } = await schemaAdmin.query(`

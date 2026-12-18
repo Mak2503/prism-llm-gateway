@@ -37,7 +37,7 @@ function ruleBased(input: PreparedGeneration): Decision {
 }
 
 export async function routePrompt(
-  pool: Pool, owner: Identity, input: PreparedGeneration, protection: ReturnType<typeof requestProtection>,
+  pool: Pool, owner: Identity & { id: string }, input: PreparedGeneration, protection: ReturnType<typeof requestProtection>,
   classify: GenerationAdapter, embed?: EmbeddingAdapter,
 ): Promise<Decision> {
   const [message] = input.messages;
@@ -85,10 +85,11 @@ export async function routePrompt(
     const model = label === 'COMPLEX' ? complexModel : fastModel;
     await pool.query(`
       INSERT INTO prism_routing_cache (tenant_id, principal_id, version, fingerprint, model, embedding, expires_at)
-      VALUES ($1, $2, $3, $4, $5, $6, clock_timestamp() + interval '24 hours')
+      SELECT $1, $2, $3, $4, $5, $6, clock_timestamp() + interval '24 hours'
+      FROM (SELECT id FROM prism_operations WHERE id = $7 AND deleted_at IS NULL FOR UPDATE) AS active
       ON CONFLICT (tenant_id, principal_id, version, fingerprint) DO UPDATE SET
         model = excluded.model, embedding = excluded.embedding, expires_at = excluded.expires_at
-    `, [...scope, fingerprint, model, protection.encryptEmbedding(fingerprint, vector)]);
+    `, [...scope, fingerprint, model, protection.encryptEmbedding(fingerprint, vector), owner.id]);
     return { model, source: 'classifier' };
   } catch {
     return ruleBased(input);

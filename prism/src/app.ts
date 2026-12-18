@@ -6,7 +6,7 @@ import { authenticate, uuid, uuidV4 } from './auth.js';
 import { transaction } from './db.js';
 import { ApiError } from './errors.js';
 import { type requestProtection, validateGeneration } from './generation.js';
-import { cancel, describe, findOperation, readResult, readUsage, submit } from './operations.js';
+import { cancel, deletedOperation, describe, findOperation, readResult, readUsage, submit } from './operations.js';
 import { eventHandler } from './stream-events.js';
 
 function retryAfter(nextAttempt: Date | null) {
@@ -21,7 +21,7 @@ export function createApp(pool?: Pool, protection?: ReturnType<typeof requestPro
     if (pool && protection) {
       try {
         await pool.query(`
-          SELECT r.content_ciphertext, e.payload_ciphertext FROM prism_results r CROSS JOIN prism_operation_events e LIMIT 0
+          SELECT operation_id FROM prism_deleted_operations LIMIT 0
         `);
         response.json({ status: 'ready' });
         return;
@@ -70,6 +70,7 @@ export function createApp(pool?: Pool, protection?: ReturnType<typeof requestPro
           const id = request.params.operation_id;
           const operation = uuid.test(id) ? await findOperation(client, owner, id, isCancel) : undefined;
           if (!operation) return new ApiError(404, 'not_found', 'Operation not found.');
+          if (operation.deleted_at) return deletedOperation(operation.id);
           if (isCancel) return { status: 200, body: describe(await cancel(client, operation, protection)) };
           if (action === 'status') return { status: 200, body: describe(operation) };
           try {

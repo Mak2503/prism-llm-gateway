@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { readdir, readFile } from 'node:fs/promises';
 import { issueKey, scopes, uuid, type Identity, type Scope } from './auth.js';
 import { connect, transaction } from './db.js';
+import { deleteOperation, replayDeletions } from './deletion.js';
 import { migrateOutputEncryption } from './migrate-output-encryption.js';
 
 const [command, first, second, third] = process.argv.slice(2);
@@ -23,6 +24,7 @@ async function run() {
     return await transaction(pool, async (client) => {
       switch (command) {
         case 'migrate': {
+          if (first !== undefined && first !== '--restore') throw new Error('Expected migrate or migrate --restore.');
           await client.query('SELECT pg_advisory_xact_lock(6147258, 0)');
           await client.query('CREATE TABLE IF NOT EXISTS prism_migrations (version integer PRIMARY KEY)');
           const directory = new URL('../migrations/', import.meta.url);
@@ -37,8 +39,12 @@ async function run() {
             await client.query('INSERT INTO prism_migrations VALUES ($1)', [version]);
             applied.add(version);
           }
-          return { version: Math.max(0, ...applied) };
+          const reapplied_deletions = await replayDeletions(client, first === '--restore');
+          const version = Math.max(0, ...applied);
+          return first === '--restore' ? { version, reapplied_deletions } : { version };
         }
+        case 'delete-operation':
+          return deleteOperation(client, id(first));
         case 'create-tenant': {
           const tenant_id = randomUUID();
           await client.query('INSERT INTO prism_tenants (id, name) VALUES ($1, $2)', [tenant_id, name(first)]);
@@ -96,7 +102,7 @@ async function run() {
           return { key_id: keyId, revoked: Boolean(rowCount) };
         }
         default:
-          throw new Error('Choose migrate, create-tenant, create-principal, set-moderation-policy, issue-key, rotate-key, or revoke-key.');
+          throw new Error('Choose a Prism operator command. Use --help to list available commands.');
       }
     });
   } finally {
@@ -106,7 +112,8 @@ async function run() {
 
 if (!command || command === '--help' || command === '-h') {
   console.log(`Prism operator commands
-  migrate
+  migrate [--restore]
+  delete-operation <operation-id>
   create-tenant <name>
   create-principal <tenant-id> <name> <user|service_account>
   set-moderation-policy <tenant-id> <standard|strict>

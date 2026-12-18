@@ -8,7 +8,7 @@ import { transaction } from './db.js';
 import { ApiError } from './errors.js';
 import { eventRetention, type StoredEvent } from './events.js';
 import type { requestProtection } from './generation.js';
-import { findOperation } from './operations.js';
+import { deletedOperation, findOperation } from './operations.js';
 
 export function eventHandler(pool: Pool, protection: ReturnType<typeof requestProtection>) {
   let openStreams = 0;
@@ -25,6 +25,7 @@ export function eventHandler(pool: Pool, protection: ReturnType<typeof requestPr
     if (initial instanceof ApiError) throw initial;
     const { owner, operation } = initial;
     if (!operation) throw new ApiError(404, 'not_found', 'Operation not found.');
+    if (operation.deleted_at) throw deletedOperation(operation.id);
     const lastEventId = request.get('Last-Event-ID') ?? '0';
     let cursor = Number(lastEventId);
     if (!/^\d{1,10}$/.test(lastEventId) || cursor > operation.event_count) {
@@ -76,15 +77,20 @@ export function eventHandler(pool: Pool, protection: ReturnType<typeof requestPr
           throw new ApiError(410, 'replay_expired', 'The event replay expired. Read the operation result.', false, undefined, id);
         }
         if (Date.now() >= revalidateAt) {
-          const current = await transaction(pool, (db) => authenticate(db, authorization, 'read'));
+          const { current, state } = await transaction(pool, async (db) => {
+            const current = await authenticate(db, authorization, 'read');
+            return { current, state: await findOperation(db, current, id) };
+          });
           if (current.principal_id !== owner.principal_id || current.tenant_id !== owner.tenant_id) {
             throw new ApiError(403, 'forbidden', 'Stream access is no longer available.');
           }
+          if (state?.deleted_at) throw deletedOperation(id);
           revalidateAt = Date.now() + 5_000;
         }
         const { rows } = await pool.query<StoredEvent>(`
           SELECT e.sequence, e.kind, e.payload_ciphertext FROM prism_operation_events e JOIN prism_operations o ON o.id = e.operation_id
-          WHERE e.operation_id = $1 AND e.sequence > $2 AND (o.terminal_at IS NULL OR o.terminal_at + interval '1 hour' > clock_timestamp())
+          WHERE e.operation_id = $1 AND e.sequence > $2 AND o.deleted_at IS NULL
+            AND (o.terminal_at IS NULL OR o.terminal_at + interval '1 hour' > clock_timestamp())
           ORDER BY e.sequence LIMIT 16
         `, [id, cursor]);
         for (const event of rows) {

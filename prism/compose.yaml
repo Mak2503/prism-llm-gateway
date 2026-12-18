@@ -54,7 +54,10 @@ services:
       DATABASE_URL: ${PRISM_MIGRATION_DATABASE_URL:-postgresql://prism_admin@db:5432/prism}
       DATABASE_PASSWORD_FILE: /run/secrets/postgres_password
       PRISM_DATA_KEY_FILE: /run/secrets/prism_data_key
+      PRISM_DELETION_JOURNAL_DIR: /var/lib/prism/deletions
     secrets: [postgres_password, prism_data_key]
+    volumes:
+      - deletion-journal:/var/lib/prism/deletions
     depends_on:
       db:
         condition: service_healthy
@@ -103,6 +106,7 @@ networks:
 
 volumes:
   pgdata:
+  deletion-journal:
 
 secrets:
   postgres_password:

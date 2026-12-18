@@ -109,10 +109,35 @@ docker compose up --build --wait
 
 For an OpenRouter deployment, use the OpenRouter startup command above in place of the second command. Keep the existing data key available when migrating or restoring the database. Backups, disk snapshots, and PostgreSQL WAL that captured the plaintext tables can still contain unencrypted content.
 
+## Delete an operation and restore a backup
+
+The operator command records the deletion in the separate `deletion-journal` Compose volume before applying it to PostgreSQL.
+
+```sh
+docker compose run --rm migrate node dist/ctl.js delete-operation '<operation UUID>'
+```
+
+Prism removes the saved answer, stream events, queued prompt, and the owner's routing cache. It keeps accounting records and the deletion marker. The owner receives `410 operation_deleted` when reading a deleted operation or replaying its known idempotency key. Keep the journal volume and its backups separately from the PostgreSQL archive. The journal contains operation and owner IDs, deletion times, and hashes of known request keys. Operations whose old idempotency claim already expired before migration 10 may have no key hash available.
+
+To test a restore locally, use a fresh database while keeping the original PostgreSQL database and deletion journal in place. Run the following from `prism/`.
+
+```sh
+umask 077
+PRISM_BACKUP_FILE="$(mktemp "${TMPDIR:-/tmp}/prism-backup.XXXXXX")"
+docker compose exec -T db pg_dump -U prism_admin -Fc prism > "$PRISM_BACKUP_FILE"
+docker compose exec -T db createdb -U prism_admin prism_restore
+docker compose exec -T db pg_restore -U prism_admin --single-transaction --exit-on-error \
+  --dbname=prism_restore < "$PRISM_BACKUP_FILE"
+PRISM_MIGRATION_DATABASE_URL=postgresql://prism_admin@db:5432/prism_restore \
+  docker compose run --rm migrate node dist/ctl.js migrate --restore
+```
+
+Keep the API and worker pointed at their current database during the restore test. For a cutover, pause deletion commands on the old database and run `migrate --restore` again before pointing either service at the restored database. The command requires an existing journal and reports how many deletions it reapplied. Backups taken after migration 10 also record the original journal's ID. If a deletion is interrupted, rerun `delete-operation` with the same ID or run the migration command to replay the saved record. Retain the data key for any answers or prompts the restore is meant to recover. Deleting an operation applies to Prism's local data. Provider-held data and old physical backups have their own retention lifecycles.
+
 ## Verify
 
 ```sh
 docker compose --profile verify run --rm --build verify
 ```
 
-The integration test creates and removes an isolated schema. It runs the CLI with the migration role and two HTTP gateway instances with the runtime role against the same PostgreSQL container. It checks ownership, admission, idempotency, key revocation, retries, usage reconciliation, encrypted result migration, and stream replay.
+The integration suite uses isolated schemas. It checks ownership, admission, idempotency, key revocation, retries, usage reconciliation, encrypted result migration, and stream replay. It also takes a PostgreSQL dump before deleting synthetic jobs, restores it, and replays the separate journal before testing access again.

@@ -9,7 +9,7 @@
     "start": "node dist/server.js",
     "ctl": "tsx src/ctl.ts",
     "migrate": "npm run ctl -- migrate",
-    "test:integration": "node --import tsx --test test/admission.test.ts",
+    "test:integration": "node --import tsx --test test/admission.test.ts test/deletion.test.ts",
     "typecheck": "tsc --noEmit -p tsconfig.json"
   },
   "dependencies": {
