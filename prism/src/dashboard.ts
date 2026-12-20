@@ -2,7 +2,7 @@ import { Router, type Request } from 'express';
 import type { Pool, PoolClient } from 'pg';
 import { checkRecovery, principalLimits } from './admission.js';
 import { authenticate, uuid, type Identity } from './auth.js';
-import { tenantOverview } from './dashboard-admin.js';
+import { tenantHealth, tenantOverview } from './dashboard-admin.js';
 import { transaction } from './db.js';
 import { ApiError } from './errors.js';
 import { availableModels, selectModel } from './models.js';
@@ -184,6 +184,9 @@ export function dashboardRouter(pool: Pool | undefined, live: boolean, settings:
 
   router.get('/overview', async (request, response) => {
     response.json(await read(request, (client, owner) => overview(client, owner, live, request)));
+  });
+  router.get('/health', async (request, response) => {
+    response.json(await read(request, (client, owner) => tenantHealth(client, owner, live, request), true));
   });
   router.get('/admin/overview', async (request, response) => {
     response.json(await read(request, (client, owner) => tenantOverview(client, owner, request), true));

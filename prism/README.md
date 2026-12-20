@@ -96,6 +96,12 @@ The admin view shows tenant totals, tenant quota headroom, and per-principal usa
 
 Use the same command with `member` to remove admin access. An existing session loses access to tenant data on its next request.
 
+### Review provider health and routing
+
+After verifying MFA, select **Provider health**. Choose the last hour, 24 hours, or seven days. The view shows observed OpenRouter generation attempts and local fixture outcomes for your tenant. A provider with no recent samples shows its observation status and configured availability. These observations come from real requests handled by Prism. The dashboard sends no provider probes and incurs no inference calls when refreshed.
+
+Routing metrics show the cache hit rate, cache misses and unavailable lookups, use of local rules, model quota fallbacks, and p95 routing latency. Cache hit rate divides cached selections actually used by hits, misses, and cached selections rejected by a model quota. The view also shows first-output latency from request acceptance, the current dispatch queue, scheduled provider retries, stream reconnects, and final operation failures broken down by cause. Samples follow the seven-day telemetry retention window and omit deleted operations.
+
 ## Stream and resume a response
 
 Submit a generation as above and set `PRISM_OPERATION_PATH` to its `Location` path, such as `/v1/operations/<id>`. Open the event stream with the Prism key.

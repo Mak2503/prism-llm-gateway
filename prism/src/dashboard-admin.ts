@@ -66,3 +66,71 @@ export async function tenantOverview(client: PoolClient, owner: Identity, reques
     rejections: rejections.map(({ total: _total, ...event }) => event),
   };
 }
+
+export async function tenantHealth(client: PoolClient, owner: Identity, live: boolean, request: Request) {
+  const { hours = '24' } = request.query;
+  if (typeof hours !== 'string' || !['1', '24', '168'].includes(hours)) {
+    throw new ApiError(400, 'invalid_dashboard_filter', 'Choose a health window of 1 hour, 24 hours, or 7 days.');
+  }
+  const { rows: [health] } = await client.query(`
+    WITH recent AS MATERIALIZED (
+      SELECT event, provider, occurred_at, outcome, failure_source, cache, routing_source, duration_ms
+      FROM prism_dashboard_observations
+      WHERE tenant_id = $1 AND occurred_at >= now() - $2::integer * interval '1 hour'
+    ), routing AS (
+      SELECT count(*)::int AS decisions,
+        count(*) FILTER (WHERE cache = 'hit')::int AS hits,
+        count(*) FILTER (WHERE cache = 'miss')::int AS misses,
+        count(*) FILTER (WHERE cache = 'rejected')::int AS rejected,
+        count(*) FILTER (WHERE cache = 'bypass')::int AS bypassed,
+        count(*) FILTER (WHERE cache = 'unavailable')::int AS unavailable,
+        count(*) FILTER (WHERE routing_source = 'rules')::int AS rules,
+        count(*) FILTER (WHERE routing_source = 'model_limit_fallback')::int AS model_fallbacks,
+        count(duration_ms)::int AS timed_samples,
+        round(percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms)) AS p95_ms
+      FROM recent WHERE event = 'routing.selected'
+    ), operations AS (
+      SELECT count(*) FILTER (WHERE outcome = 'succeeded')::int AS succeeded,
+        count(*) FILTER (WHERE outcome = 'failed')::int AS failed,
+        count(*) FILTER (WHERE outcome = 'indeterminate')::int AS indeterminate,
+        count(*) FILTER (WHERE failure_source = 'provider' AND outcome IN ('failed', 'indeterminate'))::int AS provider_failures,
+        count(*) FILTER (WHERE failure_source = 'gateway' AND outcome IN ('failed', 'indeterminate'))::int AS gateway_failures,
+        count(*) FILTER (WHERE failure_source = 'moderation' AND outcome IN ('failed', 'indeterminate'))::int AS moderation_failures,
+        count(*) FILTER (WHERE outcome IN ('failed', 'indeterminate')
+          AND coalesce(failure_source, 'unknown') = 'unknown')::int AS unknown_failures
+      FROM recent WHERE event = 'operation.finished'
+    ), providers AS (
+      SELECT p.provider, p.configured, p.unit,
+        max(r.occurred_at) AS last_sample_at,
+        count(r.event)::int AS samples,
+        count(*) FILTER (WHERE r.outcome = 'succeeded')::int AS succeeded,
+        count(*) FILTER (WHERE r.failure_source = 'provider')::int AS provider_failures,
+        count(*) FILTER (WHERE r.failure_source = 'gateway')::int AS gateway_failures,
+        count(*) FILTER (WHERE r.failure_source = 'moderation')::int AS moderation_failures,
+        count(*) FILTER (WHERE r.failure_source = 'unknown')::int AS unknown_outcomes,
+        count(*) FILTER (WHERE r.outcome IN ('canceled', 'canceled_while_in_flight'))::int AS canceled
+      FROM (VALUES ('fixture', true, 'operations', 'operation.finished'),
+                   ('openrouter', $3::boolean, 'attempts', 'provider.attempt_finished')) AS p(provider, configured, unit, event)
+      LEFT JOIN recent r ON r.provider = p.provider AND r.event = p.event
+      GROUP BY p.provider, p.configured, p.unit
+    ), first_output AS (
+      SELECT count(duration_ms)::int AS samples,
+        round(percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms)) AS p95_ms
+      FROM recent WHERE event = 'operation.first_output'
+    ), queue AS (
+      SELECT count(*)::int AS waiting,
+        round(extract(epoch FROM now() - min(o.accepted_at)) * 1000)::float8 AS oldest_wait_ms
+      FROM prism_outbox b JOIN prism_operations o ON o.id = b.operation_id
+      WHERE o.tenant_id = $1 AND o.deleted_at IS NULL AND o.terminal_at IS NULL
+        AND o.routing_started_at IS NULL AND o.attempt_count = 0
+    )
+    SELECT now() AS observed_at, $2::integer AS window_hours,
+      to_jsonb(routing) AS routing, to_jsonb(operations) AS operations,
+      (SELECT jsonb_agg(providers ORDER BY provider DESC) FROM providers) AS providers,
+      to_jsonb(first_output) AS first_output, to_jsonb(queue) AS queue,
+      (SELECT count(*)::int FROM recent WHERE event = 'provider.retry_scheduled') AS retries_scheduled,
+      (SELECT count(*)::int FROM recent WHERE event = 'stream.reconnected') AS stream_reconnects
+    FROM routing, operations, first_output, queue
+  `, [owner.tenant_id, +hours, live]);
+  return health;
+}

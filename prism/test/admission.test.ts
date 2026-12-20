@@ -6,6 +6,7 @@ import { readFile, readdir } from 'node:fs/promises';
 import { test } from 'node:test';
 import { setTimeout } from 'node:timers/promises';
 import { createApp } from '../src/app.js';
+import type { DashboardSettings } from '../src/dashboard.js';
 import { connect } from '../src/db.js';
 import { requestProtection } from '../src/generation.js';
 import { complexModel, fastModel } from '../src/models.js';
@@ -86,8 +87,8 @@ test('M1 local gateway shares admission and key state across replicas', async (t
   assert.equal(invalidMigration.status, 1);
   assert.match(invalidMigration.stderr, /64-character hex key/);
   assert.equal((await schemaAdmin.query('SELECT content FROM prism_results WHERE operation_id = $1', [legacyId])).rows[0].content, legacyText);
-  assert.deepEqual(ctl('migrate'), { version: 13 });
-  assert.deepEqual(ctl('migrate'), { version: 13 });
+  assert.deepEqual(ctl('migrate'), { version: 14 });
+  assert.deepEqual(ctl('migrate'), { version: 14 });
   await assert.rejects(schemaAdmin.query('SELECT content FROM prism_results'), { code: '42703' });
   await assert.rejects(schemaAdmin.query('SELECT payload FROM prism_operation_events'), { code: '42703' });
   const { rows: [storedLegacy] } = await schemaAdmin.query(`
@@ -122,7 +123,7 @@ test('M1 local gateway shares admission and key state across replicas', async (t
   const standardSession = dashboardToken('aal1');
   const verifiedSession = dashboardToken('aal2');
   const removedFactorSession = dashboardToken('aal2', 'removed');
-  servers.push(...databasePools.map((pool) => createApp(pool, protection, false, {
+  const dashboardSettings: DashboardSettings = {
     localKeys: true,
     supabase: {
       url: 'https://example.supabase.co',
@@ -137,7 +138,8 @@ test('M1 local gateway shares admission and key state across replicas', async (t
         return Response.json({ id: dashboardSubject, factors: token === removedFactorSession ? [] : [{ status: 'verified' }] });
       },
     },
-  }).listen(0, '127.0.0.1')));
+  };
+  servers.push(...databasePools.map((pool) => createApp(pool, protection, false, dashboardSettings).listen(0, '127.0.0.1')));
   await Promise.all(servers.map((server) => once(server, 'listening')));
   const urls = servers.map((server) => {
     const address = server.address();
@@ -233,17 +235,33 @@ test('M1 local gateway shares admission and key state across replicas', async (t
   assert.deepEqual(ownDetail.attempts, []);
   assert.ok(!('content' in ownDetail) && !('prompt' in ownDetail));
   const adminPath = `${dashboard}/admin/overview`;
+  const healthPath = `${dashboard}/health`;
   async function adminError(token: string, code: string) {
     const response = await request(0, adminPath, token);
     assert.equal(response.status, code === 'unauthorized' ? 401 : 403);
     assert.equal((await response.json()).error.code, code);
   }
   await adminError(verifiedSession, 'tenant_admin_required');
+  assert.equal((await request(0, healthPath, verifiedSession)).status, 403);
   assert.deepEqual(ctl('set-dashboard-role', tenant, principal, 'admin'), {
     tenant_id: tenant, principal_id: principal, role: 'admin',
   });
   await adminError(rotated.api_key, 'tenant_admin_required');
   await adminError(standardSession, 'mfa_required');
+  const healthNeedsMfa = await request(0, healthPath, standardSession);
+  assert.equal(healthNeedsMfa.status, 403);
+  assert.equal((await healthNeedsMfa.json()).error.code, 'mfa_required');
+  assert.equal((await request(0, healthPath, rotated.api_key)).status, 403);
+  assert.equal((await request(0, `${healthPath}?hours=999`, verifiedSession)).status, 400);
+  const fixtureHealth = await (await request(0, healthPath, verifiedSession)).json();
+  assert.equal(fixtureHealth.routing.decisions, 0);
+  assert.equal(fixtureHealth.routing.p95_ms, null);
+  assert.equal(fixtureHealth.first_output.samples, 1);
+  assert.equal(fixtureHealth.providers.find(({ provider }: { provider: string }) => provider === 'fixture').succeeded, 1);
+  const inactive = fixtureHealth.providers.find(({ provider }: { provider: string }) => provider === 'openrouter');
+  assert.equal(inactive.configured, false);
+  assert.equal(inactive.samples, 0);
+  assert.equal(inactive.last_sample_at, null);
   await adminError(removedFactorSession, 'mfa_required');
   await adminError(dashboardToken('aal2', 'unverified'), 'unauthorized');
   const dashboardProfile = await (await request(0, `${dashboard}/overview`, standardSession)).json();
@@ -294,7 +312,7 @@ test('M1 local gateway shares admission and key state across replicas', async (t
   const { rows } = await schemaAdmin.query('SELECT action FROM prism_key_events WHERE key_id IN ($1, $2) ORDER BY id', [original.key_id, rotated.key_id]);
   assert.deepEqual(rows.map(({ action }) => action), ['issued', 'rotated', 'revoked']);
 
-  const liveServer = createApp(databasePools[0], protection, true).listen(0, '127.0.0.1');
+  const liveServer = createApp(databasePools[0], protection, true, dashboardSettings).listen(0, '127.0.0.1');
   servers.push(liveServer);
   await once(liveServer, 'listening');
   const liveAddress = liveServer.address();
@@ -459,6 +477,42 @@ test('M1 local gateway shares admission and key state across replicas', async (t
   assert.equal(rejectedResult.error.code, 'provider_rate_limited');
 
   const recoverRouting = await (await generate(2, recoveryKey, randomUUID(), 'Debug an expired claim')).json();
+  assert.equal(ctl('set-dashboard-role', tenant, principal, 'admin').role, 'admin');
+  await schemaAdmin.query(`
+    INSERT INTO prism_telemetry (occurred_at, event, operation_id, fields)
+    VALUES (now() - interval '2 hours', 'routing.selected', $1,
+      '{"cache":"rejected","routing_source":"model_limit_fallback","duration_ms":450}')
+  `, [stale.operation_id]);
+  const healthResponse = await request(2, `${healthPath}?hours=1&tenant_id=${anotherTenant}`, verifiedSession);
+  assert.equal(healthResponse.status, 200);
+  assert.equal(healthResponse.headers.get('Cache-Control'), 'no-store');
+  const health = await healthResponse.json();
+  assert.equal(health.window_hours, 1);
+  assert.equal(health.routing.decisions, 6);
+  assert.equal(health.routing.hits, 2);
+  assert.equal(health.routing.misses, 3);
+  assert.equal(health.routing.unavailable, 1);
+  assert.equal(health.routing.rules, 1);
+  assert.equal(health.routing.model_fallbacks, 0);
+  assert.equal(health.routing.timed_samples, 6);
+  assert.ok(health.routing.p95_ms >= 0);
+  assert.equal(health.queue.waiting, 1);
+  assert.equal(health.operations.provider_failures, 1);
+  assert.equal(health.operations.gateway_failures, 1);
+  assert.equal(health.operations.unknown_failures, 1);
+  assert.equal(health.retries_scheduled, 2);
+  const observedOpenRouter = health.providers.find(({ provider }: { provider: string }) => provider === 'openrouter');
+  assert.equal(observedOpenRouter.configured, true);
+  assert.equal(observedOpenRouter.succeeded, 7);
+  assert.equal(observedOpenRouter.provider_failures, 3);
+  assert.equal(observedOpenRouter.unknown_outcomes, 1);
+  const dailyHealth = await (await request(2, healthPath, verifiedSession)).json();
+  assert.equal(dailyHealth.routing.rejected, 1);
+  assert.equal(dailyHealth.routing.model_fallbacks, 1);
+  assert.ok(!JSON.stringify(health).includes('gen-recovered') && !JSON.stringify(health).includes('Debug a crash'));
+  assert.equal(ctl('set-dashboard-role', tenant, principal, 'member').role, 'member');
+  assert.equal((await request(2, healthPath, verifiedSession)).status, 403);
+
   let recoveryGenerations = 0;
   const recoveredRouteAdapter = openRouterAdapter('test-key', async () => {
     recoveryGenerations++;

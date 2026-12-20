@@ -23,7 +23,11 @@ export function createApp(pool?: Pool, protection?: ReturnType<typeof requestPro
   app.get('/ready', async (_request, response) => {
     if (pool && protection) {
       try {
-        await pool.query('SELECT t.occurred_at, d.subject, r.retry_at FROM prism_telemetry t CROSS JOIN prism_dashboard_identities d CROSS JOIN prism_generation_rejections r LIMIT 0');
+        await pool.query(`
+          SELECT t.occurred_at, d.subject, r.retry_at, h.event
+          FROM prism_telemetry t CROSS JOIN prism_dashboard_identities d
+          CROSS JOIN prism_generation_rejections r CROSS JOIN prism_dashboard_observations h LIMIT 0
+        `);
         response.json({ status: 'ready' });
         return;
       } catch {

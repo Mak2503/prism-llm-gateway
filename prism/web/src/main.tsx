@@ -21,6 +21,7 @@ const tabs = [
   { name: 'Operations', icon: List, description: 'Review the status, routing, and attempts for your recent requests.' },
   { name: 'Models', icon: Layers3, description: 'Browse the models configured for this Prism instance.' },
   { name: 'Tenant admin', icon: ShieldCheck, description: 'Review usage and quota activity across your tenant.' },
+  { name: 'Provider health', icon: Activity, description: 'Review observed provider activity and routing performance for your tenant.' },
 ] as const;
 type Tab = typeof tabs[number]['name'];
 type Credentials = { kind: 'local' | 'github'; token: string };
@@ -289,6 +290,7 @@ const authError = new URLSearchParams(window.location.search).get('error_descrip
 
 function App() {
   const [tab, setTab] = useState<Tab>('Overview');
+  const [hours, setHours] = useState('24');
   const [filters, setFilters] = useState<Filters>(initialFilters);
   const [config, setConfig] = useState<Config>();
   const [configError, setConfigError] = useState('');
@@ -353,7 +355,7 @@ function App() {
       }
     }
     setCredentials(undefined);
-    if (tab === 'Tenant admin') setTab('Overview');
+    if (adminTab) setTab('Overview');
     setLive(undefined);
     setDetail(undefined);
     setError('');
@@ -367,6 +369,7 @@ function App() {
   }
 
   const data = credentials ? live?.token === credentials.token ? live.data : undefined : preview(filters);
+  const adminTab = tab === 'Tenant admin' || tab === 'Provider health';
   const isAdmin = data?.profile.dashboard_admin && credentials?.kind === 'github' && !!client;
   const currentTab = tabs.find(({ name }) => name === tab)!;
   return (
@@ -375,7 +378,7 @@ function App() {
         <div className="brand"><span className="brand-mark" aria-hidden="true" /><span>Prism</span></div>
         <nav aria-label="Workspace">
           <p className="nav-label">Workspace</p>
-          {tabs.filter(({ name }) => name !== 'Tenant admin' || isAdmin).map(({ name, icon: Icon }) => <button key={name} aria-current={tab === name ? 'page' : undefined} onClick={() => navigate(name)}><Icon size={18} />{name}</button>)}
+          {tabs.filter(({ name }) => (name !== 'Tenant admin' && name !== 'Provider health') || isAdmin).map(({ name, icon: Icon }) => <button key={name} aria-current={tab === name ? 'page' : undefined} onClick={() => navigate(name)}><Icon size={18} />{name}</button>)}
         </nav>
         <div className="sidebar-account">
           <div className="avatar" aria-hidden="true">{(data?.profile.name ?? 'P').slice(0, 1).toUpperCase()}</div>
@@ -397,7 +400,11 @@ function App() {
             <div><h1>{tab}</h1><p className="muted">{currentTab.description}</p></div>
             {tab !== 'Models' && (
               <div className="page-actions">
-                <label className="range"><CalendarDays size={16} /><select aria-label="Date range" value={filters.days} onChange={(event) => setFilters({ ...filters, days: event.target.value, page: 1 })}><option value="7">Last 7 days</option><option value="14">Last 14 days</option><option value="30">Last 30 days</option></select></label>
+                {tab === 'Provider health'
+                  ? <label className="range"><Clock3 size={16} /><select aria-label="Health window" value={hours} onChange={(event) => setHours(event.target.value)}>
+                    <option value="1">Last hour</option><option value="24">Last 24 hours</option><option value="168">Last 7 days</option>
+                  </select></label>
+                  : <label className="range"><CalendarDays size={16} /><select aria-label="Date range" value={filters.days} onChange={(event) => setFilters({ ...filters, days: event.target.value, page: 1 })}><option value="7">Last 7 days</option><option value="14">Last 14 days</option><option value="30">Last 30 days</option></select></label>}
                 <button className="icon-button refresh" aria-label="Refresh dashboard" title="Refresh dashboard" disabled={loading} onClick={() => setRefresh((value) => value + 1)}><RefreshCw size={17} /></button>
               </div>
             )}
@@ -414,9 +421,9 @@ function App() {
           </>}
           {data && tab === 'Operations' && <Operations data={data} filters={filters} onFilter={setFilters} onDetail={setDetail} />}
           {data && tab === 'Models' && <Models data={data} />}
-          {data && tab === 'Tenant admin' && (isAdmin && client && credentials
+          {data && adminTab && (isAdmin && client && credentials
             ? <Suspense fallback={<div className="panel empty" role="status">Loading tenant dashboard…</div>}>
-              <Admin key={`${credentials.token}:${filters.days}`} token={credentials.token} client={client} days={filters.days} refresh={refresh} />
+              <Admin key={`${credentials.token}:${tab}:${filters.days}`} token={credentials.token} client={client} days={filters.days} hours={tab === 'Provider health' ? hours : undefined} refresh={refresh} />
             </Suspense>
             : <div className="panel empty">Sign in with a tenant administrator account to view this page.</div>)}
         </main>

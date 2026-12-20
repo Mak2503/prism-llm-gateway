@@ -1,6 +1,7 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { Activity, ChevronLeft, ChevronRight, CircleAlert, Clock3, ShieldCheck, Users, Zap } from 'lucide-react';
 import { useEffect, useState, type FormEvent } from 'react';
+import Health, { type TenantHealth } from './Health';
 import { DashboardError, dashboardRequest, fullDate, number } from './data';
 
 type Usage = {
@@ -180,24 +181,29 @@ function TenantUsage({ data, days, page, onPage }: { data: TenantOverview; days:
   </>;
 }
 
-export default function Admin({ client, token, days, refresh }: { client: SupabaseClient; token: string; days: string; refresh: number }) {
+export default function Admin({ client, token, days, hours, refresh }: {
+  client: SupabaseClient; token: string; days: string; hours?: string; refresh: number;
+}) {
   const [page, setPage] = useState(1);
   const [retry, setRetry] = useState(0);
-  const [result, setResult] = useState<{ key: string; data?: TenantOverview; error?: string; mfa?: boolean }>();
-  const key = `${days}:${page}:${refresh}:${retry}`;
+  const [result, setResult] = useState<{ key: string; usage?: TenantOverview; health?: TenantHealth; error?: string; mfa?: boolean }>();
+  const key = `${hours ?? days}:${page}:${refresh}:${retry}`;
   useEffect(() => {
     const controller = new AbortController();
-    dashboardRequest<TenantOverview>(`admin/overview?days=${days}&page=${page}`, token, controller.signal)
-      .then((data) => { if (!controller.signal.aborted) setResult({ key, data }); })
+    const request = hours
+      ? dashboardRequest<TenantHealth>(`health?hours=${hours}`, token, controller.signal).then((health) => ({ health }))
+      : dashboardRequest<TenantOverview>(`admin/overview?days=${days}&page=${page}`, token, controller.signal).then((usage) => ({ usage }));
+    request.then((data) => { if (!controller.signal.aborted) setResult({ key, ...data }); })
       .catch((error: Error) => {
         if (!controller.signal.aborted) setResult({ key, error: error.message, mfa: error instanceof DashboardError && error.code === 'mfa_required' });
       });
     return () => controller.abort();
-  }, [days, key, page, token]);
+  }, [days, hours, key, page, token]);
 
   if (result?.key !== key) return <div className="panel empty" role="status">Loading tenant dashboard…</div>;
   if (result.mfa) return <Authenticator client={client} onVerified={() => setRetry((value) => value + 1)} />;
   if (result.error) return <div className="notice" role="alert"><CircleAlert size={19} /><div>{result.error}</div>
     <button className="button" onClick={() => setRetry((value) => value + 1)}>Retry</button></div>;
-  return result.data && <TenantUsage data={result.data} days={days} page={page} onPage={setPage} />;
+  if (result.health) return <Health data={result.health} />;
+  return result.usage && <TenantUsage data={result.usage} days={days} page={page} onPage={setPage} />;
 }
