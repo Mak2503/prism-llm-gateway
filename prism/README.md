@@ -50,7 +50,37 @@ curl -i http://127.0.0.1:3000/v1/generations \
 
 Use the returned `Location` to poll status, append `/result` to retrieve the outcome, or send `POST` to `/cancel` on that operation path. `GET /v1/usage` returns the signed-in principal’s UTC-day totals and active token reservations. Repeat the original payload and idempotency key to recover the same operation. The fixture uses UTF-8 byte counts and message overhead as a conservative token estimate. It returns fixed text without sending the prompt to a provider.
 
-The local cohort allows five accepted generations per principal per UTC day and one active generation per principal. Credentials for the same principal share limits. Status and result polling, stream connections, cancellation, and usage reads have independent allowances. Hosted operator sign-in, production edge limits, and the web dashboard are tracked in [the milestone plan](../milestone.md).
+The local cohort allows five accepted generations per principal per UTC day and one active generation per principal. Credentials for the same principal share limits. Status and result polling, stream connections, cancellation, and usage reads have independent allowances.
+
+## Open the dashboard
+
+After rebuilding and starting the stack, open [Prism Dashboard](http://127.0.0.1:3000/dashboard/). Compose builds the React app in `web/` and serves it from the API port. The dashboard initially shows labeled sample data.
+
+1. Select **Connect** and enter a Prism key for your principal with the `read` and `usage` scopes. The generation key above already has both scopes.
+2. Open **Overview** to see historical requests and tokens, current usage against your limits, and recent operations. Daily quotas use UTC.
+3. Open **Operations** to filter by model or status and select an operation to see its routing, token counts, and provider attempts. Deleted operations stay in quota accounting and disappear from the dashboard history.
+4. Open **Models** to see the configured models and their supported capabilities.
+
+The dashboard is read-only. To issue a dedicated dashboard key, run the `issue-key` command above with `read,usage`. Local key sign-in is enabled in Compose by default. Set `PRISM_DASHBOARD_LOCAL_KEYS=0` to disable it.
+
+For frontend development with the API running, start Vite and open [the development dashboard](http://127.0.0.1:5173/dashboard/).
+
+```sh
+npm ci --prefix web
+npm run dev --prefix web
+```
+
+If the API uses another port, set `PRISM_DEV_API` to its origin when starting Vite.
+
+### Enable GitHub sign-in
+
+1. Configure the GitHub provider in Supabase Auth. Add the deployed dashboard address, including `/dashboard/`, to Supabase’s redirect allow list. For local Compose use `http://127.0.0.1:3000/dashboard/`. Add the Vite address if you develop with GitHub sign-in.
+2. Set `PRISM_SUPABASE_URL` to the HTTPS Supabase project origin and `PRISM_SUPABASE_PUBLISHABLE_KEY` to its publishable key in `.env`, then restart the Compose stack with `--build --wait`.
+3. After the user signs in through GitHub, get that user’s UUID from Supabase Auth and link it to an existing Prism user principal. The user can then load their dashboard.
+
+```sh
+docker compose run --rm migrate node dist/ctl.js link-dashboard-user '<Supabase user UUID>' '<tenant UUID>' '<principal UUID>'
+```
 
 ## Stream and resume a response
 

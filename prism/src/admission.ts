@@ -2,8 +2,10 @@ import type { PoolClient } from 'pg';
 import type { Identity } from './auth.js';
 import { ApiError } from './errors.js';
 
+export const principalLimits = { name: 'principal', minute: 5, burst: 2, daily: 5, concurrency: 1, tokens: 50_000 } as const;
+
 const scopes = [
-  { name: 'principal', minute: 5, burst: 2, daily: 5, concurrency: 1, tokens: 50_000 },
+  principalLimits,
   { name: 'tenant', minute: 20, burst: 5, daily: 50, concurrency: 10, tokens: 500_000 },
   { name: 'model', minute: 30, burst: 10, daily: 50, concurrency: 10, tokens: 500_000 },
   { name: 'provider', minute: 30, burst: 10, daily: 50, concurrency: 10, tokens: 500_000 },
@@ -71,7 +73,7 @@ function secondsUntil(reset: number, now: Date) {
   return Math.max(1, Math.ceil((reset - now.getTime()) / 1_000));
 }
 
-const recoveryLimits = { read: 120, cancel: 30, usage: 30, stream: 30 };
+const recoveryLimits = { read: 120, cancel: 30, usage: 30, stream: 30, dashboard: 30 };
 
 export async function checkRecovery(client: PoolClient, identity: Identity, action: keyof typeof recoveryLimits) {
   const { rows: [window] } = await client.query<{ count: number; retry_after: number }>(`

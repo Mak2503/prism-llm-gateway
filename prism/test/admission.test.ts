@@ -86,8 +86,8 @@ test('M1 local gateway shares admission and key state across replicas', async (t
   assert.equal(invalidMigration.status, 1);
   assert.match(invalidMigration.stderr, /64-character hex key/);
   assert.equal((await schemaAdmin.query('SELECT content FROM prism_results WHERE operation_id = $1', [legacyId])).rows[0].content, legacyText);
-  assert.deepEqual(ctl('migrate'), { version: 11 });
-  assert.deepEqual(ctl('migrate'), { version: 11 });
+  assert.deepEqual(ctl('migrate'), { version: 12 });
+  assert.deepEqual(ctl('migrate'), { version: 12 });
   await assert.rejects(schemaAdmin.query('SELECT content FROM prism_results'), { code: '42703' });
   await assert.rejects(schemaAdmin.query('SELECT payload FROM prism_operation_events'), { code: '42703' });
   const { rows: [storedLegacy] } = await schemaAdmin.query(`
@@ -116,7 +116,21 @@ test('M1 local gateway shares admission and key state across replicas', async (t
   const otherKey = ctl('issue-key', tenant, otherPrincipal, 'generate,read,cancel,usage');
   const outsiderKey = ctl('issue-key', anotherTenant, outsider, 'read,usage');
 
-  servers.push(...databasePools.map((pool) => createApp(pool, protection).listen(0, '127.0.0.1')));
+  const dashboardSubject = randomUUID();
+  servers.push(...databasePools.map((pool) => createApp(pool, protection, false, {
+    localKeys: true,
+    supabase: {
+      url: 'https://example.supabase.co',
+      publishableKey: 'sb_publishable_test',
+      request: async (url, options) => {
+        assert.equal(String(url), 'https://example.supabase.co/auth/v1/user');
+        assert.equal(new Headers(options?.headers).get('apikey'), 'sb_publishable_test');
+        return new Headers(options?.headers).get('Authorization') === 'Bearer test.user.token'
+          ? Response.json({ id: dashboardSubject })
+          : new Response(null, { status: 401 });
+      },
+    },
+  }).listen(0, '127.0.0.1')));
   await Promise.all(servers.map((server) => once(server, 'listening')));
   const urls = servers.map((server) => {
     const address = server.address();
@@ -186,6 +200,31 @@ test('M1 local gateway shares admission and key state across replicas', async (t
   assert.equal(settled.settled_operations, 1);
   assert.equal(settled.reserved_tokens, 0);
   assert.equal(settled.output_tokens, 8);
+
+  const dashboard = '/dashboard/api';
+  assert.equal((await fetch(`${urls[0]}${dashboard}/overview`)).status, 401);
+  assert.equal((await request(0, `${dashboard}/overview`, usageOnly.api_key)).status, 403);
+  assert.equal((await request(0, `${dashboard}/overview`, 'test.invalid.token')).status, 401);
+  assert.equal((await request(0, `${dashboard}/overview`, 'test.user.token')).status, 403);
+  assert.deepEqual(ctl('link-dashboard-user', dashboardSubject, tenant, principal), {
+    subject: dashboardSubject, tenant_id: tenant, principal_id: principal,
+  });
+  const ownerOverview = await request(0, `${dashboard}/overview?status=succeeded&days=14`, 'test.user.token');
+  assert.equal(ownerOverview.status, 200);
+  assert.equal(ownerOverview.headers.get('Cache-Control'), 'no-store');
+  const ownerData = await ownerOverview.json();
+  assert.equal(ownerData.profile.name, 'Evaluator');
+  assert.equal(ownerData.activity.length, 14);
+  assert.equal(ownerData.today.output_tokens, 8);
+  assert.deepEqual(ownerData.operations.map(({ id }: { id: string }) => id), [first.id]);
+  const localOverview = await (await request(0, `${dashboard}/overview`, rotated.api_key)).json();
+  assert.deepEqual(localOverview.operations.map(({ id }: { id: string }) => id), [first.id]);
+  assert.equal((await request(0, `${dashboard}/operations/${another.id}`, rotated.api_key)).status, 404);
+  const ownDetail = await (await request(0, `${dashboard}/operations/${first.id}`, rotated.api_key)).json();
+  assert.equal(ownDetail.status, 'succeeded');
+  assert.equal(ownDetail.output_tokens, 8);
+  assert.deepEqual(ownDetail.attempts, []);
+  assert.ok(!('content' in ownDetail) && !('prompt' in ownDetail));
 
   const racers = await Promise.all(databasePools.map((_, replica) => generate(replica, rotated.api_key, randomUUID())));
   assert.deepEqual(racers.map(({ status }) => status).sort(), [202, 429]);

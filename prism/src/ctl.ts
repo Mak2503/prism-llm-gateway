@@ -67,6 +67,24 @@ async function run() {
           `, [tenant_id, principal_id, name(second), third]);
           return { tenant_id, principal_id };
         }
+        case 'link-dashboard-user': {
+          const subject = id(first).toLowerCase();
+          const tenant_id = id(second).toLowerCase();
+          const principal_id = id(third).toLowerCase();
+          const { rowCount } = await client.query(`
+            INSERT INTO prism_dashboard_identities (subject, tenant_id, principal_id)
+            SELECT $1, tenant_id, id FROM prism_principals
+            WHERE (tenant_id, id) = ($2, $3) AND kind = 'user' AND disabled_at IS NULL
+            ON CONFLICT (subject) DO NOTHING
+          `, [subject, tenant_id, principal_id]);
+          if (!rowCount) {
+            const { rows: [linked] } = await client.query<Identity>('SELECT tenant_id, principal_id FROM prism_dashboard_identities WHERE subject = $1', [subject]);
+            if (!linked || linked.tenant_id !== tenant_id || linked.principal_id !== principal_id) {
+              throw new Error('An active user principal is required and an existing dashboard link cannot be reassigned.');
+            }
+          }
+          return { subject, tenant_id, principal_id };
+        }
         case 'set-moderation-policy': {
           const tenant_id = id(first);
           if (second !== 'standard' && second !== 'strict') throw new Error('Choose standard or strict.');
@@ -125,6 +143,7 @@ if (!command || command === '--help' || command === '-h') {
   metrics [hours]
   create-tenant <name>
   create-principal <tenant-id> <name> <user|service_account>
+  link-dashboard-user <supabase-user-id> <tenant-id> <principal-id>
   set-moderation-policy <tenant-id> <standard|strict>
   issue-key <tenant-id> <principal-id> <comma-separated scopes>
   rotate-key <key-id>

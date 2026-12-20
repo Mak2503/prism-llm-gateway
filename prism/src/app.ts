@@ -1,9 +1,11 @@
 import { randomUUID } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 import express, { type ErrorRequestHandler, type Request } from 'express';
 import type { Pool } from 'pg';
 import { checkRecovery } from './admission.js';
 import { authenticate, uuid, uuidV4 } from './auth.js';
 import { transaction } from './db.js';
+import { dashboardRouter, type DashboardSettings } from './dashboard.js';
 import { ApiError } from './errors.js';
 import { type requestProtection, validateGeneration } from './generation.js';
 import { cancel, deletedOperation, describe, findOperation, readResult, readUsage, submit } from './operations.js';
@@ -14,14 +16,14 @@ function retryAfter(nextAttempt: Date | null) {
   return String(nextAttempt ? Math.max(1, Math.ceil((nextAttempt.getTime() - Date.now()) / 1_000)) : 1);
 }
 
-export function createApp(pool?: Pool, protection?: ReturnType<typeof requestProtection>, live = false) {
+export function createApp(pool?: Pool, protection?: ReturnType<typeof requestProtection>, live = false, dashboard: DashboardSettings = { localKeys: false }) {
   const app = express();
   app.disable('x-powered-by');
   app.get('/health', (_request, response) => response.json({ status: 'ok' }));
   app.get('/ready', async (_request, response) => {
     if (pool && protection) {
       try {
-        await pool.query('SELECT occurred_at FROM prism_telemetry LIMIT 0');
+        await pool.query('SELECT occurred_at, subject FROM prism_telemetry CROSS JOIN prism_dashboard_identities LIMIT 0');
         response.json({ status: 'ready' });
         return;
       } catch {
@@ -31,7 +33,7 @@ export function createApp(pool?: Pool, protection?: ReturnType<typeof requestPro
     response.status(503).json({ status: 'unavailable' });
   });
 
-  app.use('/v1', (request, response, next) => {
+  app.use(['/v1', '/dashboard/api'], (request, response, next) => {
     response.locals.requestId = randomUUID();
     const started = performance.now();
     response.once('finish', () => {
@@ -44,6 +46,17 @@ export function createApp(pool?: Pool, protection?: ReturnType<typeof requestPro
     response.set({ 'Cache-Control': 'no-store', 'X-Request-Id': response.locals.requestId });
     next();
   });
+  app.use('/dashboard/api', dashboardRouter(pool, live, dashboard));
+  const webDirectory = fileURLToPath(new URL('../web/dist/', import.meta.url));
+  app.get('/dashboard', (_request, response) => {
+    const authOrigin = dashboard.supabase ? ` ${dashboard.supabase.url}` : '';
+    response.set({
+      'Cache-Control': 'no-cache',
+      'Content-Security-Policy': `default-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'${authOrigin}; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'`,
+    });
+    response.sendFile('index.html', { root: webDirectory });
+  });
+  app.use('/dashboard/assets', express.static(`${webDirectory}assets`, { immutable: true, maxAge: '1y', index: false }));
   if (!pool || !protection) {
     app.use('/v1', () => { throw new ApiError(503, 'unavailable', 'The gateway database is not configured.', true); });
   } else {

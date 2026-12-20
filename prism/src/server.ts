@@ -1,5 +1,6 @@
 import { createApp } from './app.js';
 import { connect } from './db.js';
+import { dashboardSettings } from './dashboard.js';
 import { requestProtection } from './generation.js';
 import { configuredOpenRouter } from './openrouter.js';
 import { startWorker } from './worker.js';
@@ -17,7 +18,7 @@ const live = process.env.PRISM_OPENROUTER_ENABLED === '1';
 const inlineWorker = process.env.PRISM_INLINE_WORKER !== '0';
 const openRouter = pool && live && inlineWorker ? configuredOpenRouter() : undefined;
 if (pool && live && inlineWorker && !openRouter) throw new Error('Set OPENROUTER_API_KEY_FILE for the inline worker.');
-const app = createApp(pool, protection, live);
+const app = createApp(pool, protection, live, dashboardSettings());
 let stopWorker: ReturnType<typeof startWorker> | undefined;
 let stopping = false;
 

@@ -15,7 +15,7 @@ function verifier(secret: string) {
   return createHash('sha256').update(secret).digest();
 }
 
-export async function authenticate(client: PoolClient, authorization: string | undefined, scope: Scope) {
+export async function authenticate(client: PoolClient, authorization: string | undefined, scope: Scope | readonly Scope[]) {
   const unauthenticated = new ApiError(401, 'unauthorized', 'A valid Prism API key is required.');
   const match = authorization?.match(bearer);
   if (!match) throw unauthenticated;
@@ -29,7 +29,8 @@ export async function authenticate(client: PoolClient, authorization: string | u
     FOR SHARE OF k, p, t
   `, [match[1]]);
   if (!key || !timingSafeEqual(key.verifier, verifier(match[2]))) throw unauthenticated;
-  if (!key.scopes.includes(scope)) {
+  const required = typeof scope === 'string' ? [scope] : scope;
+  if (!required.every((permission) => key.scopes.includes(permission))) {
     throw new ApiError(403, 'forbidden', 'The API key lacks the required permission.');
   }
   return { tenant_id: key.tenant_id, principal_id: key.principal_id };

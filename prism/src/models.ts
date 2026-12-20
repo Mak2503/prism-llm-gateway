@@ -17,6 +17,10 @@ const openRouterModels = [fastModel, complexModel].map((model) => ({
   supportsTemperature: true,
 }));
 
+export function availableModels(live: boolean) {
+  return live ? [...openRouterModels, fixture] : [fixture];
+}
+
 export function selectModel(requested: string | undefined, live: boolean) {
   if (requested === fixture.model) return fixture;
   if (!requested) return live ? openRouterModels[0] : fixture;
