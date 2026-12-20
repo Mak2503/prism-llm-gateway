@@ -86,8 +86,8 @@ test('M1 local gateway shares admission and key state across replicas', async (t
   assert.equal(invalidMigration.status, 1);
   assert.match(invalidMigration.stderr, /64-character hex key/);
   assert.equal((await schemaAdmin.query('SELECT content FROM prism_results WHERE operation_id = $1', [legacyId])).rows[0].content, legacyText);
-  assert.deepEqual(ctl('migrate'), { version: 10 });
-  assert.deepEqual(ctl('migrate'), { version: 10 });
+  assert.deepEqual(ctl('migrate'), { version: 11 });
+  assert.deepEqual(ctl('migrate'), { version: 11 });
   await assert.rejects(schemaAdmin.query('SELECT content FROM prism_results'), { code: '42703' });
   await assert.rejects(schemaAdmin.query('SELECT payload FROM prism_operation_events'), { code: '42703' });
   const { rows: [storedLegacy] } = await schemaAdmin.query(`
@@ -102,6 +102,7 @@ test('M1 local gateway shares admission and key state across replicas', async (t
   if (appDatabase) {
     await assert.rejects(databasePools[0].query('UPDATE prism_api_keys SET revoked_at = NULL WHERE false'), { code: '42501' });
     await assert.rejects(databasePools[1].query('SELECT * FROM prism_key_events'), { code: '42501' });
+    await assert.rejects(databasePools[1].query('SELECT fields FROM prism_telemetry'), { code: '42501' });
   }
 
   const { tenant_id: tenant } = ctl('create-tenant', 'Evaluation');
@@ -656,4 +657,43 @@ test('M1 local gateway shares admission and key state across replicas', async (t
   const guardedFrames = readFrames(await (await request(2, guardedStream.links.events, guardKey)).text());
   assert.equal(guardedFrames.filter(({ kind }) => kind === 'delta').map(({ payload }) => payload.text).join(''), safeText);
   assert.equal(guardedFrames.at(-1).payload.error.code, 'policy_blocked');
+
+  await setTimeout(1_050);
+  const disconnected = await (await submitLive(2, randomUUID(), liveRequest, guardKey)).json();
+  const brokenPersistence = openRouterStreamAdapter('test-key', async () => {
+    const connection = t.mock.method(databasePools[0], 'connect', async () => {
+      connection.mock.restore();
+      throw Object.assign(new Error('Simulated database disconnect while publishing a delta'), { code: '08006' });
+    });
+    return new Response(frame({ id: 'gen-gateway-interruption', choices: [{ delta: { content: 'Synthetic unsaved delta' } }] }));
+  });
+  assert.equal(await processNext(databasePools[0], protection, adapter, undefined, brokenPersistence), true);
+  const disconnectedResult = await (await request(2, disconnected.links.result, guardKey)).json();
+  assert.equal(disconnectedResult.error.code, 'gateway_stream_interrupted');
+  assert.equal(disconnectedResult.content, '');
+
+  const metrics = ctl('metrics', '24');
+  assert.equal(metrics.window_hours, 24);
+  assert.equal(metrics.queue.pending, 0);
+  assert.ok(metrics.queue.samples > 0 && metrics.queue.p95_wait_ms >= 0);
+  assert.ok(metrics.routing.hits >= 2 && metrics.routing.misses > 0 && metrics.routing.p95_latency_ms >= 0);
+  assert.ok(metrics.routing.unavailable > 0 && metrics.routing.bypasses > 0);
+  assert.ok(metrics.provider_attempts.some(({ outcome }) => outcome === 'provider_rate_limited'));
+  assert.ok(metrics.quota_rejections.concurrency_limit > 0);
+  assert.ok(metrics.retries_scheduled > 0 && metrics.stream_reconnects > 0 && metrics.first_output_p95_ms >= 0);
+  assert.ok(metrics.operation_failures.moderation > 0 && metrics.operation_failures.unknown > 0);
+  assert.ok(metrics.operation_failures.gateway > 0);
+  assert.ok(metrics.usage.input_tokens > 0 && metrics.usage.output_tokens > 0);
+
+  const { rows: timeline } = await schemaAdmin.query(`
+    SELECT event, request_id FROM prism_telemetry WHERE operation_id = $1 ORDER BY occurred_at
+  `, [first.id]);
+  const accepted = timeline.find(({ event }) => event === 'operation.accepted');
+  assert.ok(duplicateResponses.some((response) => response.headers.get('x-request-id') === accepted?.request_id));
+  assert.ok(timeline.some(({ event }) => event === 'operation.finished'));
+  const { rows: [redaction] } = await schemaAdmin.query(`
+    SELECT count(*)::int AS leaked FROM prism_telemetry
+    WHERE strpos(fields::text, $1) > 0 OR strpos(fields::text, $2) > 0 OR strpos(fields::text, $3) > 0
+  `, ['A synthetic prompt', rejectedText, rotated.api_key]);
+  assert.equal(redaction.leaked, 0);
 });

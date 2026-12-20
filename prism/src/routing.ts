@@ -8,6 +8,7 @@ type Model = typeof fastModel | typeof complexModel;
 type Decision = {
   model: Model;
   source: 'exact_cache' | 'semantic_cache' | 'classifier' | 'rules';
+  cache: 'hit' | 'miss' | 'bypass' | 'unavailable';
 };
 
 const cacheVersion = `routing-v1:${embeddingModel}:256`;
@@ -30,10 +31,10 @@ function cosine(left: number[], right: number[]) {
   return dot / Math.sqrt(leftMagnitude * rightMagnitude);
 }
 
-function ruleBased(input: PreparedGeneration): Decision {
+function ruleBased(input: PreparedGeneration, cache: Decision['cache'] = 'bypass'): Decision {
   const prompt = input.messages.filter(({ role }) => role === 'user').map(({ content }) => content).join('\n');
   const complex = prompt.length > 2_000 || /```|\b(debug|stack trace|prove|refactor|trade-offs?|algorithm)\b/i.test(prompt);
-  return { model: complex ? complexModel : fastModel, source: 'rules' };
+  return { model: complex ? complexModel : fastModel, source: 'rules', cache };
 }
 
 export async function routePrompt(
@@ -54,17 +55,17 @@ export async function routePrompt(
       ORDER BY (fingerprint = $4) DESC, expires_at DESC LIMIT 32
     `, [...scope, fingerprint]);
     const exact = rows.find((entry) => entry.fingerprint.equals(fingerprint) && validModel(entry.model));
-    if (exact && validModel(exact.model)) return { model: exact.model, source: 'exact_cache' };
+    if (exact && validModel(exact.model)) return { model: exact.model, source: 'exact_cache', cache: 'hit' };
 
     const vector = await embed(message.content);
-    if (!vector) return ruleBased(input);
+    if (!vector) return ruleBased(input, 'unavailable');
     let best: Decision | undefined;
     let bestScore = similarityThreshold;
     for (const entry of rows) {
       if (!validModel(entry.model)) continue;
       const score = cosine(vector, protection.decryptEmbedding(entry.fingerprint, entry.embedding));
       if (score >= bestScore) {
-        best = { model: entry.model, source: 'semantic_cache' };
+        best = { model: entry.model, source: 'semantic_cache', cache: 'hit' };
         bestScore = score;
       }
     }
@@ -79,9 +80,9 @@ export async function routePrompt(
         message,
       ],
     }, 3_000);
-    if (!('content' in classification)) return ruleBased(input);
+    if (!('content' in classification)) return ruleBased(input, 'miss');
     const label = classification.content.trim().toUpperCase();
-    if (label !== 'SIMPLE' && label !== 'COMPLEX') return ruleBased(input);
+    if (label !== 'SIMPLE' && label !== 'COMPLEX') return ruleBased(input, 'miss');
     const model = label === 'COMPLEX' ? complexModel : fastModel;
     await pool.query(`
       INSERT INTO prism_routing_cache (tenant_id, principal_id, version, fingerprint, model, embedding, expires_at)
@@ -90,8 +91,8 @@ export async function routePrompt(
       ON CONFLICT (tenant_id, principal_id, version, fingerprint) DO UPDATE SET
         model = excluded.model, embedding = excluded.embedding, expires_at = excluded.expires_at
     `, [...scope, fingerprint, model, protection.encryptEmbedding(fingerprint, vector), owner.id]);
-    return { model, source: 'classifier' };
+    return { model, source: 'classifier', cache: 'miss' };
   } catch {
-    return ruleBased(input);
+    return ruleBased(input, 'unavailable');
   }
 }

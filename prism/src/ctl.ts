@@ -4,6 +4,7 @@ import { issueKey, scopes, uuid, type Identity, type Scope } from './auth.js';
 import { connect, transaction } from './db.js';
 import { deleteOperation, replayDeletions } from './deletion.js';
 import { migrateOutputEncryption } from './migrate-output-encryption.js';
+import { readMetrics } from './telemetry.js';
 
 const [command, first, second, third] = process.argv.slice(2);
 
@@ -45,6 +46,13 @@ async function run() {
         }
         case 'delete-operation':
           return deleteOperation(client, id(first));
+        case 'metrics': {
+          const hours = first === undefined ? 24 : Number(first);
+          if (!Number.isInteger(hours) || hours < 1 || hours > 168 || second !== undefined) {
+            throw new Error('Choose a metrics window from 1 to 168 hours.');
+          }
+          return readMetrics(client, hours);
+        }
         case 'create-tenant': {
           const tenant_id = randomUUID();
           await client.query('INSERT INTO prism_tenants (id, name) VALUES ($1, $2)', [tenant_id, name(first)]);
@@ -114,6 +122,7 @@ if (!command || command === '--help' || command === '-h') {
   console.log(`Prism operator commands
   migrate [--restore]
   delete-operation <operation-id>
+  metrics [hours]
   create-tenant <name>
   create-principal <tenant-id> <name> <user|service_account>
   set-moderation-policy <tenant-id> <standard|strict>

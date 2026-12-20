@@ -2,6 +2,7 @@ import type { Pool, PoolClient } from 'pg';
 import { lockAdmission } from './admission.js';
 import { transaction } from './db.js';
 import type { UsageLookup } from './openrouter.js';
+import { recordEvent } from './telemetry.js';
 
 const maxLookups = 4;
 
@@ -43,10 +44,14 @@ export async function reconcileNextUsage(pool: Pool, lookup: UsageLookup) {
   if (result.status === 'confirmed') {
     await transaction(pool, async (client) => {
       await lockAdmission(client);
-      await client.query(`
+      const updated = await client.query(`
         UPDATE prism_usage_reconciliation SET input_tokens = $3, output_tokens = $4, completed_at = clock_timestamp()
         WHERE operation_id = $1 AND lookup_count = $2 AND completed_at IS NULL
       `, [...params, result.inputTokens, result.outputTokens]);
+      if (updated.rowCount) await recordEvent(client, 'usage.reconciled', {
+        operation_id: claim.operation_id, provider: 'openrouter',
+        input_tokens: result.inputTokens, output_tokens: result.outputTokens, estimated: false,
+      });
     });
     return true;
   }

@@ -66,7 +66,7 @@ test('an older PostgreSQL backup cannot restore deleted jobs or allow their keys
   const pgEnv = { ...process.env, PGPASSWORD: pgPassword };
 
   await admin.query(`CREATE SCHEMA ${schema}`);
-  assert.deepEqual(ctl('migrate'), { version: 10 });
+  assert.deepEqual(ctl('migrate'), { version: 11 });
   if (runtimeDatabase) await assert.rejects(app.query('DELETE FROM prism_deleted_operations WHERE false'), { code: '42501' });
   const tenant = ctl('create-tenant', 'Deletion test').tenant_id;
   function user(name: string) {
@@ -143,9 +143,9 @@ test('an older PostgreSQL backup cannot restore deleted jobs or allow their keys
   assert.equal(wrongJournal.status, 1);
   assert.match(wrongJournal.stderr, /journal is missing or does not match/);
   const replayStarted = performance.now();
-  assert.deepEqual(ctl('migrate', '--restore'), { version: 10, reapplied_deletions: 3 });
+  assert.deepEqual(ctl('migrate', '--restore'), { version: 11, reapplied_deletions: 3 });
   t.diagnostic(`Isolated backup restore took ${Math.round(restoreMs)} ms. Deletion replay took ${Math.round(performance.now() - replayStarted)} ms.`);
-  assert.deepEqual(ctl('migrate', '--restore'), { version: 10, reapplied_deletions: 0 });
+  assert.deepEqual(ctl('migrate', '--restore'), { version: 11, reapplied_deletions: 0 });
   await start();
   await assertPurged();
 });

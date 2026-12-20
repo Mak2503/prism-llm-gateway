@@ -9,6 +9,7 @@ import { ApiError } from './errors.js';
 import { eventRetention, type StoredEvent } from './events.js';
 import type { requestProtection } from './generation.js';
 import { deletedOperation, findOperation } from './operations.js';
+import { observeGateway } from './telemetry.js';
 
 export function eventHandler(pool: Pool, protection: ReturnType<typeof requestProtection>) {
   let openStreams = 0;
@@ -25,6 +26,7 @@ export function eventHandler(pool: Pool, protection: ReturnType<typeof requestPr
     if (initial instanceof ApiError) throw initial;
     const { owner, operation } = initial;
     if (!operation) throw new ApiError(404, 'not_found', 'Operation not found.');
+    response.locals.operationId = operation.id;
     if (operation.deleted_at) throw deletedOperation(operation.id);
     const lastEventId = request.get('Last-Event-ID') ?? '0';
     let cursor = Number(lastEventId);
@@ -64,6 +66,9 @@ export function eventHandler(pool: Pool, protection: ReturnType<typeof requestPr
     }
 
     try {
+      if (cursor > 0) await observeGateway(pool, 'stream.reconnected', {
+        request_id: response.locals.requestId, operation_id: operation.id,
+      });
       response.status(200).set({
         'Content-Type': 'text/event-stream; charset=utf-8',
         'Cache-Control': 'no-cache, no-store, no-transform',

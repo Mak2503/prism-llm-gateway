@@ -3,6 +3,7 @@ import type { requestProtection } from './generation.js';
 import type { configuredOpenRouter } from './openrouter.js';
 import { expireRetainedData, processNext } from './operations.js';
 import { reconcileNextUsage } from './reconciliation.js';
+import { logEvent, safeCode } from './telemetry.js';
 
 const pollInterval = 250;
 const maxRetryDelay = 30_000;
@@ -34,11 +35,7 @@ export function startWorker(pool: Pool, protection: ReturnType<typeof requestPro
         delay = pollInterval;
       } catch (error) {
         delay = delay === pollInterval ? 1_000 : Math.min(delay * 2, maxRetryDelay);
-        const code = (error as { code?: unknown } | null)?.code;
-        console.error(`Prism worker failed during ${stage}.`, {
-          code: typeof code === 'string' && /^[A-Z0-9_]{2,32}$/.test(code) ? code : 'UNKNOWN',
-          retry_ms: delay,
-        });
+        logEvent('gateway.worker_failed', { stage, code: safeCode(error), delay_ms: delay, failure_source: 'gateway' }, 'error');
       } finally {
         if (!stopping) timer = setTimeout(tick, delay);
       }

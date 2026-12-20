@@ -8,6 +8,7 @@ import { ApiError } from './errors.js';
 import { type requestProtection, validateGeneration } from './generation.js';
 import { cancel, deletedOperation, describe, findOperation, readResult, readUsage, submit } from './operations.js';
 import { eventHandler } from './stream-events.js';
+import { logEvent, observeGateway, safeCode } from './telemetry.js';
 
 function retryAfter(nextAttempt: Date | null) {
   return String(nextAttempt ? Math.max(1, Math.ceil((nextAttempt.getTime() - Date.now()) / 1_000)) : 1);
@@ -20,9 +21,7 @@ export function createApp(pool?: Pool, protection?: ReturnType<typeof requestPro
   app.get('/ready', async (_request, response) => {
     if (pool && protection) {
       try {
-        await pool.query(`
-          SELECT operation_id FROM prism_deleted_operations LIMIT 0
-        `);
+        await pool.query('SELECT occurred_at FROM prism_telemetry LIMIT 0');
         response.json({ status: 'ready' });
         return;
       } catch {
@@ -32,8 +31,16 @@ export function createApp(pool?: Pool, protection?: ReturnType<typeof requestPro
     response.status(503).json({ status: 'unavailable' });
   });
 
-  app.use('/v1', (_request, response, next) => {
+  app.use('/v1', (request, response, next) => {
     response.locals.requestId = randomUUID();
+    const started = performance.now();
+    response.once('finish', () => {
+      logEvent('api.request_finished', {
+        request_id: response.locals.requestId, operation_id: response.locals.operationId,
+        method: request.method, route: request.route?.path, status: response.statusCode,
+        duration_ms: Math.round(performance.now() - started),
+      });
+    });
     response.set({ 'Cache-Control': 'no-store', 'X-Request-Id': response.locals.requestId });
     next();
   });
@@ -52,8 +59,9 @@ export function createApp(pool?: Pool, protection?: ReturnType<typeof requestPro
         const owner = await authenticate(client, request.get('authorization'), 'generate');
         const key = request.get('idempotency-key');
         if (!key || !uuidV4.test(key)) throw new ApiError(400, 'invalid_request', 'A UUIDv4 Idempotency-Key is required.');
-        return submit(client, owner, key.toLowerCase(), validateGeneration(request.body), protection, live);
+        return submit(client, owner, key.toLowerCase(), validateGeneration(request.body), protection, live, response.locals.requestId);
       });
+      response.locals.operationId = operation.id;
       const body = describe(operation);
       if (!operation.terminal_at) response.set({ Location: body.links.self, 'Retry-After': retryAfter(operation.next_attempt_at) });
       response.status(operation.terminal_at ? 200 : 202).json(body);
@@ -70,6 +78,7 @@ export function createApp(pool?: Pool, protection?: ReturnType<typeof requestPro
           const id = request.params.operation_id;
           const operation = uuid.test(id) ? await findOperation(client, owner, id, isCancel) : undefined;
           if (!operation) return new ApiError(404, 'not_found', 'Operation not found.');
+          response.locals.operationId = operation.id;
           if (operation.deleted_at) return deletedOperation(operation.id);
           if (isCancel) return { status: 200, body: describe(await cancel(client, operation, protection)) };
           if (action === 'status') return { status: 200, body: describe(operation) };
@@ -104,7 +113,7 @@ export function createApp(pool?: Pool, protection?: ReturnType<typeof requestPro
   }
 
   app.use('/v1', () => { throw new ApiError(404, 'not_found', 'Endpoint not found.'); });
-  const handleError: ErrorRequestHandler = (error: unknown, _request, response, _next) => {
+  const handleError: ErrorRequestHandler = async (error: unknown, request, response, _next) => {
     const type = (error as { type?: string } | null)?.type;
     let detail: ApiError;
     if (error instanceof ApiError) detail = error;
@@ -113,9 +122,17 @@ export function createApp(pool?: Pool, protection?: ReturnType<typeof requestPro
     else if (type === 'encoding.unsupported' || type === 'charset.unsupported') {
       detail = new ApiError(415, 'unsupported_media_type', 'Use uncompressed UTF-8 JSON.');
     } else {
-      console.error('Prism request failed', { request_id: response.locals.requestId });
+      logEvent('gateway.request_failed', {
+        request_id: response.locals.requestId, operation_id: response.locals.operationId,
+        code: safeCode(error), failure_source: 'gateway',
+      }, 'error');
       detail = new ApiError(503, 'unavailable', 'The gateway is temporarily unavailable.', true);
     }
+    if (detail.operationId) response.locals.operationId = detail.operationId;
+    if (detail.status === 429 && pool) await observeGateway(pool, 'api.limited', {
+      request_id: response.locals.requestId, operation_id: detail.operationId,
+      route: request.route?.path, code: detail.code, retry_after: detail.retryAfter,
+    });
     if (detail.retryAfter) response.set('Retry-After', String(detail.retryAfter));
     response.status(detail.status).json({
       error: { code: detail.code, message: detail.message, retryable: detail.retryable },

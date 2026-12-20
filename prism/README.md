@@ -134,6 +134,17 @@ PRISM_MIGRATION_DATABASE_URL=postgresql://prism_admin@db:5432/prism_restore \
 
 Keep the API and worker pointed at their current database during the restore test. For a cutover, pause deletion commands on the old database and run `migrate --restore` again before pointing either service at the restored database. The command requires an existing journal and reports how many deletions it reapplied. Backups taken after migration 10 also record the original journal's ID. If a deletion is interrupted, rerun `delete-operation` with the same ID or run the migration command to replay the saved record. Retain the data key for any answers or prompts the restore is meant to recover. Deleting an operation applies to Prism's local data. Provider-held data and old physical backups have their own retention lifecycles.
 
+## Observe the gateway
+
+Prism writes one JSON object per log line for API requests, accepted operations, routing decisions, provider attempts, retries, and terminal outcomes. Match `request_id` to the API's `X-Request-Id` header, then follow `operation_id` across the API and worker logs. Provider attempts add `attempt_no` within that operation.
+
+```sh
+docker compose logs --no-log-prefix api worker
+docker compose run --rm migrate node dist/ctl.js metrics 24
+```
+
+`metrics` is an operator command. It defaults to 24 hours and accepts windows from 1 to 168 hours. It reports the current queue and its oldest pending request, latency percentiles, routing cache outcomes, provider attempts, retries, quota rejections, stream reconnects, and accounted tokens. Token totals use the reconciled ledger. Event-based measurements begin with migration 11 and are retained for seven days. Runtime database failures still appear in logs when PostgreSQL is unavailable. The telemetry excludes prompts, output, credentials, embeddings, and raw provider errors.
+
 ## Verify
 
 ```sh
