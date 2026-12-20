@@ -133,14 +133,18 @@ test('an older PostgreSQL backup cannot restore deleted jobs or allow their keys
   await assertPurged();
   await stop();
   await schemaAdmin.query(`DROP SCHEMA ${schema} CASCADE`);
+  const restoreStarted = performance.now();
   execFileSync('pg_restore', ['--exit-on-error', '--single-transaction', '--dbname', pgUrl.href, backup], { env: pgEnv });
+  const restoreMs = performance.now() - restoreStarted;
   assert.equal((await schemaAdmin.query('SELECT count(*)::int AS count FROM prism_results')).rows[0].count, 1);
   const wrongJournal = spawnSync(process.execPath, ['--import', 'tsx', 'src/ctl.ts', 'migrate', '--restore'], {
     env: { ...cliEnv, PRISM_DELETION_JOURNAL_DIR: backupDir }, encoding: 'utf8',
   });
   assert.equal(wrongJournal.status, 1);
   assert.match(wrongJournal.stderr, /journal is missing or does not match/);
+  const replayStarted = performance.now();
   assert.deepEqual(ctl('migrate', '--restore'), { version: 10, reapplied_deletions: 3 });
+  t.diagnostic(`Isolated backup restore took ${Math.round(restoreMs)} ms. Deletion replay took ${Math.round(performance.now() - replayStarted)} ms.`);
   assert.deepEqual(ctl('migrate', '--restore'), { version: 10, reapplied_deletions: 0 });
   await start();
   await assertPurged();

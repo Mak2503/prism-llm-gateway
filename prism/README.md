@@ -141,3 +141,13 @@ docker compose --profile verify run --rm --build verify
 ```
 
 The integration suite uses isolated schemas. It checks ownership, admission, idempotency, key revocation, retries, usage reconciliation, encrypted result migration, and stream replay. It also takes a PostgreSQL dump before deleting synthetic jobs, restores it, and replays the separate journal before testing access again.
+
+To run just the crash and database connection drill, use the same verification container.
+
+```sh
+docker compose --profile verify run --rm --build verify npm run test:recovery
+```
+
+The drill kills worker subprocesses with `SIGKILL` before dispatch and after a local HTTP provider accepts a request. It checks that a replacement worker recovers queued jobs, preserves operation IDs, and settles a possibly accepted request as `indeterminate` with one recorded provider attempt. It also interrupts PostgreSQL connections through a TCP relay dedicated to the test and verifies that the API returns retryable `503` responses and resumes queued jobs after reconnecting. Lease and deadline timestamps are advanced in the isolated schema to keep the drill short.
+
+The full integration suite reports the time for the isolated PostgreSQL restore and deletion replay separately. These timings describe the synthetic dataset in the local environment.
