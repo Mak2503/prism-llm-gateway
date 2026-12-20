@@ -23,7 +23,7 @@ export function createApp(pool?: Pool, protection?: ReturnType<typeof requestPro
   app.get('/ready', async (_request, response) => {
     if (pool && protection) {
       try {
-        await pool.query('SELECT occurred_at, subject FROM prism_telemetry CROSS JOIN prism_dashboard_identities LIMIT 0');
+        await pool.query('SELECT t.occurred_at, d.subject, r.retry_at FROM prism_telemetry t CROSS JOIN prism_dashboard_identities d CROSS JOIN prism_generation_rejections r LIMIT 0');
         response.json({ status: 'ready' });
         return;
       } catch {
@@ -70,6 +70,7 @@ export function createApp(pool?: Pool, protection?: ReturnType<typeof requestPro
     }, json, async (request, response) => {
       const operation = await transaction(pool, async (client) => {
         const owner = await authenticate(client, request.get('authorization'), 'generate');
+        response.locals.generationOwner = owner;
         const key = request.get('idempotency-key');
         if (!key || !uuidV4.test(key)) throw new ApiError(400, 'invalid_request', 'A UUIDv4 Idempotency-Key is required.');
         return submit(client, owner, key.toLowerCase(), validateGeneration(request.body), protection, live, response.locals.requestId);
@@ -145,7 +146,7 @@ export function createApp(pool?: Pool, protection?: ReturnType<typeof requestPro
     if (detail.status === 429 && pool) await observeGateway(pool, 'api.limited', {
       request_id: response.locals.requestId, operation_id: detail.operationId,
       route: request.route?.path, code: detail.code, retry_after: detail.retryAfter,
-    });
+    }, response.locals.generationOwner);
     if (detail.retryAfter) response.set('Retry-After', String(detail.retryAfter));
     response.status(detail.status).json({
       error: { code: detail.code, message: detail.message, retryable: detail.retryable },

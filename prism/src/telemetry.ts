@@ -1,4 +1,5 @@
 import type { Pool, PoolClient } from 'pg';
+import type { Identity } from './auth.js';
 import { afterCommit, transaction } from './db.js';
 
 type Fields = {
@@ -42,17 +43,18 @@ export function failureSource(code: string): Fields['failure_source'] {
   return 'gateway';
 }
 
-export async function recordEvent(client: PoolClient, event: string, fields: Fields) {
+export async function recordEvent(client: PoolClient, event: string, fields: Fields, owner?: Identity) {
   const { request_id, operation_id, ...metadata } = fields;
   await client.query(`
-    INSERT INTO prism_telemetry (event, request_id, operation_id, fields) VALUES ($1, $2, $3, $4)
-  `, [event, request_id ?? null, operation_id ?? null, metadata]);
+    INSERT INTO prism_telemetry (event, request_id, operation_id, fields, tenant_id, principal_id)
+    VALUES ($1, $2, $3, $4, $5, $6)
+  `, [event, request_id ?? null, operation_id ?? null, metadata, owner?.tenant_id ?? null, owner?.principal_id ?? null]);
   afterCommit(client, () => logEvent(event, fields));
 }
 
-export async function observeGateway(pool: Pool, event: string, fields: Fields) {
+export async function observeGateway(pool: Pool, event: string, fields: Fields, owner?: Identity) {
   try {
-    await transaction(pool, (client) => recordEvent(client, event, fields));
+    await transaction(pool, (client) => recordEvent(client, event, fields, owner));
   } catch (error) {
     logEvent(event, fields);
     logEvent('gateway.telemetry_failed', { code: safeCode(error), request_id: fields.request_id }, 'error');

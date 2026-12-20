@@ -18,7 +18,7 @@ export type Detail = Operation & {
 };
 
 export type Overview = {
-  profile: { name: string; tenant: string; observed_at: string; resets_at: string; active: number };
+  profile: { name: string; tenant: string; observed_at: string; resets_at: string; active: number; dashboard_admin: boolean };
   today: { accepted_operations: number; settled_operations: number; input_tokens: number; output_tokens: number; reserved_tokens: number; estimated: boolean };
   activity: { day: string; requests: number; succeeded: number; input_tokens: number; output_tokens: number; estimated: boolean }[];
   limits: { requests: number; tokens: number; active: number };
@@ -31,7 +31,7 @@ export type Config = { local_keys: boolean; supabase: { url: string; publishable
 export type Filters = { days: string; model: string; status: string; page: number };
 
 export class DashboardError extends Error {
-  constructor(public status: number, message: string) { super(message); }
+  constructor(public status: number, message: string, public code?: string) { super(message); }
 }
 
 export async function dashboardRequest<T>(path: string, token?: string, signal?: AbortSignal): Promise<T> {
@@ -41,7 +41,7 @@ export async function dashboardRequest<T>(path: string, token?: string, signal?:
   });
   if (!response.ok) {
     const body = await response.json().catch(() => null);
-    throw new DashboardError(response.status, body?.error?.message ?? 'The dashboard service is temporarily unavailable.');
+    throw new DashboardError(response.status, body?.error?.message ?? 'The dashboard service is temporarily unavailable.', body?.error?.code);
   }
   return response.json();
 }
@@ -104,7 +104,7 @@ export function preview(filters: Filters): Overview {
   const daily = catalog.at(-1)!;
   const offset = (filters.page - 1) * 8;
   return {
-    profile: { name: 'Preview user', tenant: 'Demo workspace', observed_at: now.toISOString(), resets_at: new Date(utc + 86_400_000).toISOString(), active: 1 },
+    profile: { name: 'Preview user', tenant: 'Demo workspace', observed_at: now.toISOString(), resets_at: new Date(utc + 86_400_000).toISOString(), active: 1, dashboard_admin: false },
     today: {
       accepted_operations: daily.length, settled_operations: daily.length - 1, reserved_tokens: 760, estimated: true,
       input_tokens: daily.reduce((sum, item) => sum + (item.input_tokens ?? 0), 0),

@@ -85,6 +85,17 @@ async function run() {
           }
           return { subject, tenant_id, principal_id };
         }
+        case 'set-dashboard-role': {
+          const tenant_id = id(first);
+          const principal_id = id(second);
+          if (third !== 'admin' && third !== 'member') throw new Error('Choose admin or member.');
+          const { rowCount } = await client.query(`
+            UPDATE prism_principals SET dashboard_admin = $3
+            WHERE (tenant_id, id) = ($1, $2) AND kind = 'user' AND disabled_at IS NULL
+          `, [tenant_id, principal_id, third === 'admin']);
+          if (!rowCount) throw new Error('An active user principal is required.');
+          return { tenant_id, principal_id, role: third };
+        }
         case 'set-moderation-policy': {
           const tenant_id = id(first);
           if (second !== 'standard' && second !== 'strict') throw new Error('Choose standard or strict.');
@@ -144,6 +155,7 @@ if (!command || command === '--help' || command === '-h') {
   create-tenant <name>
   create-principal <tenant-id> <name> <user|service_account>
   link-dashboard-user <supabase-user-id> <tenant-id> <principal-id>
+  set-dashboard-role <tenant-id> <principal-id> <admin|member>
   set-moderation-policy <tenant-id> <standard|strict>
   issue-key <tenant-id> <principal-id> <comma-separated scopes>
   rotate-key <key-id>

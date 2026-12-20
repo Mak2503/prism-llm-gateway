@@ -3,7 +3,7 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 import {
   Activity, ArrowDownLeft, ArrowRight, ArrowUpRight, Box, CalendarDays, Check, ChevronLeft, ChevronRight,
   CircleAlert, CircleCheck, Clipboard, Clock3, Command, Layers3, LayoutDashboard, List, LogIn, LogOut,
-  RefreshCw, Workflow, X, Zap,
+  RefreshCw, ShieldCheck, Workflow, X, Zap,
 } from 'lucide-react';
 import { lazy, Suspense, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
@@ -13,12 +13,14 @@ import {
 } from './data';
 import './styles.css';
 
+const Admin = lazy(() => import('./Admin'));
 const Traffic = lazy(() => import('./Traffic'));
 
 const tabs = [
   { name: 'Overview', icon: LayoutDashboard, description: 'Track your requests, token usage, and daily limits.' },
   { name: 'Operations', icon: List, description: 'Review the status, routing, and attempts for your recent requests.' },
   { name: 'Models', icon: Layers3, description: 'Browse the models configured for this Prism instance.' },
+  { name: 'Tenant admin', icon: ShieldCheck, description: 'Review usage and quota activity across your tenant.' },
 ] as const;
 type Tab = typeof tabs[number]['name'];
 type Credentials = { kind: 'local' | 'github'; token: string };
@@ -351,6 +353,7 @@ function App() {
       }
     }
     setCredentials(undefined);
+    if (tab === 'Tenant admin') setTab('Overview');
     setLive(undefined);
     setDetail(undefined);
     setError('');
@@ -364,14 +367,15 @@ function App() {
   }
 
   const data = credentials ? live?.token === credentials.token ? live.data : undefined : preview(filters);
+  const isAdmin = data?.profile.dashboard_admin && credentials?.kind === 'github' && !!client;
   const currentTab = tabs.find(({ name }) => name === tab)!;
   return (
-    <div className="shell">
+    <div className={`shell ${isAdmin ? 'shell-admin' : ''}`}>
       <aside className="sidebar">
         <div className="brand"><span className="brand-mark" aria-hidden="true" /><span>Prism</span></div>
         <nav aria-label="Workspace">
           <p className="nav-label">Workspace</p>
-          {tabs.map(({ name, icon: Icon }) => <button key={name} aria-current={tab === name ? 'page' : undefined} onClick={() => navigate(name)}><Icon size={18} />{name}</button>)}
+          {tabs.filter(({ name }) => name !== 'Tenant admin' || isAdmin).map(({ name, icon: Icon }) => <button key={name} aria-current={tab === name ? 'page' : undefined} onClick={() => navigate(name)}><Icon size={18} />{name}</button>)}
         </nav>
         <div className="sidebar-account">
           <div className="avatar" aria-hidden="true">{(data?.profile.name ?? 'P').slice(0, 1).toUpperCase()}</div>
@@ -410,6 +414,11 @@ function App() {
           </>}
           {data && tab === 'Operations' && <Operations data={data} filters={filters} onFilter={setFilters} onDetail={setDetail} />}
           {data && tab === 'Models' && <Models data={data} />}
+          {data && tab === 'Tenant admin' && (isAdmin && client && credentials
+            ? <Suspense fallback={<div className="panel empty" role="status">Loading tenant dashboard…</div>}>
+              <Admin key={`${credentials.token}:${filters.days}`} token={credentials.token} client={client} days={filters.days} refresh={refresh} />
+            </Suspense>
+            : <div className="panel empty">Sign in with a tenant administrator account to view this page.</div>)}
         </main>
       </div>
       {connecting && <Connect config={config} configError={configError || authError || ''} client={client} onClose={() => setConnecting(false)} onConnect={(token) => {

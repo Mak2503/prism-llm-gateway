@@ -4,9 +4,11 @@ import { ApiError } from './errors.js';
 
 export const principalLimits = { name: 'principal', minute: 5, burst: 2, daily: 5, concurrency: 1, tokens: 50_000 } as const;
 
+export const tenantLimits = { name: 'tenant', minute: 20, burst: 5, daily: 50, concurrency: 10, tokens: 500_000 } as const;
+
 const scopes = [
   principalLimits,
-  { name: 'tenant', minute: 20, burst: 5, daily: 50, concurrency: 10, tokens: 500_000 },
+  tenantLimits,
   { name: 'model', minute: 30, burst: 10, daily: 50, concurrency: 10, tokens: 500_000 },
   { name: 'provider', minute: 30, burst: 10, daily: 50, concurrency: 10, tokens: 500_000 },
   { name: 'global', minute: 30, burst: 10, daily: 50, concurrency: 10, tokens: 500_000 },

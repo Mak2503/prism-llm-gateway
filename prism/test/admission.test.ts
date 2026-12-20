@@ -86,8 +86,8 @@ test('M1 local gateway shares admission and key state across replicas', async (t
   assert.equal(invalidMigration.status, 1);
   assert.match(invalidMigration.stderr, /64-character hex key/);
   assert.equal((await schemaAdmin.query('SELECT content FROM prism_results WHERE operation_id = $1', [legacyId])).rows[0].content, legacyText);
-  assert.deepEqual(ctl('migrate'), { version: 12 });
-  assert.deepEqual(ctl('migrate'), { version: 12 });
+  assert.deepEqual(ctl('migrate'), { version: 13 });
+  assert.deepEqual(ctl('migrate'), { version: 13 });
   await assert.rejects(schemaAdmin.query('SELECT content FROM prism_results'), { code: '42703' });
   await assert.rejects(schemaAdmin.query('SELECT payload FROM prism_operation_events'), { code: '42703' });
   const { rows: [storedLegacy] } = await schemaAdmin.query(`
@@ -117,6 +117,11 @@ test('M1 local gateway shares admission and key state across replicas', async (t
   const outsiderKey = ctl('issue-key', anotherTenant, outsider, 'read,usage');
 
   const dashboardSubject = randomUUID();
+  const dashboardToken = (aal: string, signature = 'verified') =>
+    `test.${Buffer.from(JSON.stringify({ sub: dashboardSubject, aal })).toString('base64url')}.${signature}`;
+  const standardSession = dashboardToken('aal1');
+  const verifiedSession = dashboardToken('aal2');
+  const removedFactorSession = dashboardToken('aal2', 'removed');
   servers.push(...databasePools.map((pool) => createApp(pool, protection, false, {
     localKeys: true,
     supabase: {
@@ -125,9 +130,11 @@ test('M1 local gateway shares admission and key state across replicas', async (t
       request: async (url, options) => {
         assert.equal(String(url), 'https://example.supabase.co/auth/v1/user');
         assert.equal(new Headers(options?.headers).get('apikey'), 'sb_publishable_test');
-        return new Headers(options?.headers).get('Authorization') === 'Bearer test.user.token'
-          ? Response.json({ id: dashboardSubject })
-          : new Response(null, { status: 401 });
+        const token = new Headers(options?.headers).get('Authorization')?.slice('Bearer '.length);
+        if (token !== standardSession && token !== verifiedSession && token !== removedFactorSession) {
+          return new Response(null, { status: 401 });
+        }
+        return Response.json({ id: dashboardSubject, factors: token === removedFactorSession ? [] : [{ status: 'verified' }] });
       },
     },
   }).listen(0, '127.0.0.1')));
@@ -205,11 +212,11 @@ test('M1 local gateway shares admission and key state across replicas', async (t
   assert.equal((await fetch(`${urls[0]}${dashboard}/overview`)).status, 401);
   assert.equal((await request(0, `${dashboard}/overview`, usageOnly.api_key)).status, 403);
   assert.equal((await request(0, `${dashboard}/overview`, 'test.invalid.token')).status, 401);
-  assert.equal((await request(0, `${dashboard}/overview`, 'test.user.token')).status, 403);
+  assert.equal((await request(0, `${dashboard}/overview`, standardSession)).status, 403);
   assert.deepEqual(ctl('link-dashboard-user', dashboardSubject, tenant, principal), {
     subject: dashboardSubject, tenant_id: tenant, principal_id: principal,
   });
-  const ownerOverview = await request(0, `${dashboard}/overview?status=succeeded&days=14`, 'test.user.token');
+  const ownerOverview = await request(0, `${dashboard}/overview?status=succeeded&days=14`, standardSession);
   assert.equal(ownerOverview.status, 200);
   assert.equal(ownerOverview.headers.get('Cache-Control'), 'no-store');
   const ownerData = await ownerOverview.json();
@@ -225,6 +232,51 @@ test('M1 local gateway shares admission and key state across replicas', async (t
   assert.equal(ownDetail.output_tokens, 8);
   assert.deepEqual(ownDetail.attempts, []);
   assert.ok(!('content' in ownDetail) && !('prompt' in ownDetail));
+  const adminPath = `${dashboard}/admin/overview`;
+  async function adminError(token: string, code: string) {
+    const response = await request(0, adminPath, token);
+    assert.equal(response.status, code === 'unauthorized' ? 401 : 403);
+    assert.equal((await response.json()).error.code, code);
+  }
+  await adminError(verifiedSession, 'tenant_admin_required');
+  assert.deepEqual(ctl('set-dashboard-role', tenant, principal, 'admin'), {
+    tenant_id: tenant, principal_id: principal, role: 'admin',
+  });
+  await adminError(rotated.api_key, 'tenant_admin_required');
+  await adminError(standardSession, 'mfa_required');
+  await adminError(removedFactorSession, 'mfa_required');
+  await adminError(dashboardToken('aal2', 'unverified'), 'unauthorized');
+  const dashboardProfile = await (await request(0, `${dashboard}/overview`, standardSession)).json();
+  assert.equal(dashboardProfile.profile.dashboard_admin, true);
+  assert.equal((await request(0, `${dashboard}/operations/${another.id}`, verifiedSession)).status, 404);
+
+  await schemaAdmin.query(`
+    INSERT INTO prism_telemetry (occurred_at, event, fields, tenant_id, principal_id)
+    VALUES ('2025-01-01T00:00:00Z', 'api.limited', '{"code":"expired"}', $1, $2),
+           (now() - interval '1 second', 'api.limited', '{"code":"rate_limit","retry_after":31}', $1, $2),
+           (now(), 'api.limited', '{"code":"other_tenant"}', $3, $4)
+  `, [tenant, principal, anotherTenant, outsider]);
+  const adminResponse = await request(1, `${adminPath}?days=14&tenant_id=${anotherTenant}`, verifiedSession);
+  assert.equal(adminResponse.status, 200);
+  assert.equal(adminResponse.headers.get('Cache-Control'), 'no-store');
+  const tenantDashboard = await adminResponse.json();
+  assert.equal(tenantDashboard.usage.tenant, 'Evaluation');
+  assert.equal(tenantDashboard.usage.requests, 2);
+  assert.equal(tenantDashboard.usage.succeeded, 1);
+  assert.equal(tenantDashboard.usage.output_tokens, 8);
+  assert.deepEqual(tenantDashboard.principals.map(({ id, requests }: { id: string; requests: number }) => [id, requests]).sort(),
+    [[principal, 1], [otherPrincipal, 1]].sort());
+  assert.equal(tenantDashboard.rejection_count, 2);
+  const concurrency = tenantDashboard.rejections.find(({ code }: { code: string }) => code === 'concurrency_limit');
+  assert.equal(concurrency.name, 'Evaluator');
+  assert.equal(concurrency.retry_at, null);
+  const timed = tenantDashboard.rejections.find(({ code }: { code: string }) => code === 'rate_limit');
+  assert.equal(Date.parse(timed.retry_at) - Date.parse(timed.occurred_at), 31_000);
+  assert.equal((await request(0, `${adminPath}?days=60`, verifiedSession)).status, 400);
+
+  assert.equal(ctl('set-dashboard-role', tenant, principal, 'member').role, 'member');
+  await adminError(verifiedSession, 'tenant_admin_required');
+
 
   const racers = await Promise.all(databasePools.map((_, replica) => generate(replica, rotated.api_key, randomUUID())));
   assert.deepEqual(racers.map(({ status }) => status).sort(), [202, 429]);

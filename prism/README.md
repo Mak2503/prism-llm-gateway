@@ -82,6 +82,20 @@ If the API uses another port, set `PRISM_DEV_API` to its origin when starting Vi
 docker compose run --rm migrate node dist/ctl.js link-dashboard-user '<Supabase user UUID>' '<tenant UUID>' '<principal UUID>'
 ```
 
+### Open the tenant admin dashboard
+
+After enabling GitHub sign-in, grant the role to a linked Prism user through the operator CLI.
+
+```sh
+docker compose run --rm migrate node dist/ctl.js set-dashboard-role '<tenant UUID>' '<principal UUID>' admin
+```
+
+Sign in with GitHub, select **Tenant admin**, and verify a code from your authenticator app. If you are setting up MFA for the first time, add the account in your authenticator app using the QR code or setup key shown in Prism. Supabase Auth must allow TOTP enrollment and verification.
+
+The admin view shows tenant totals, tenant quota headroom, and per-principal usage. Its quota rejection list shows authenticated generation requests recorded over the last seven days. Tenant attribution begins after this migration. A retry time reflects the guidance Prism gave at rejection. Concurrent operation limits can clear when a request finishes. Tenant usage includes retained accounting for deleted operations.
+
+Use the same command with `member` to remove admin access. An existing session loses access to tenant data on its next request.
+
 ## Stream and resume a response
 
 Submit a generation as above and set `PRISM_OPERATION_PATH` to its `Location` path, such as `/v1/operations/<id>`. Open the event stream with the Prism key.

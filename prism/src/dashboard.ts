@@ -2,6 +2,7 @@ import { Router, type Request } from 'express';
 import type { Pool, PoolClient } from 'pg';
 import { checkRecovery, principalLimits } from './admission.js';
 import { authenticate, uuid, type Identity } from './auth.js';
+import { tenantOverview } from './dashboard-admin.js';
 import { transaction } from './db.js';
 import { ApiError } from './errors.js';
 import { availableModels, selectModel } from './models.js';
@@ -38,17 +39,29 @@ async function verifySession(supabase: Supabase, authorization: string) {
   }
   if (response.status === 401 || response.status === 403) throw unauthenticated;
   if (!response.ok) throw new ApiError(503, 'auth_unavailable', 'Dashboard sign-in is temporarily unavailable.', true);
-  const user: { id?: unknown } | null = await response.json();
+  const user: { id?: unknown; factors?: { status?: string }[] } | null = await response.json();
   if (typeof user?.id !== 'string' || !uuid.test(user.id)) throw unauthenticated;
-  return user.id;
+
+  // Read assurance only after Supabase Auth verifies this same bearer token.
+  let mfa = false;
+  try {
+    const payload = JSON.parse(Buffer.from(authorization.split('.')[1], 'base64url').toString('utf8'));
+    mfa = payload?.sub === user.id && payload.aal === 'aal2' &&
+      Array.isArray(user.factors) && user.factors.some((factor) => factor?.status === 'verified');
+  } catch {
+    // A missing or invalid assurance claim never grants elevated access.
+  }
+  return { subject: user.id, mfa };
 }
+
+type DashboardIdentity = Identity & { dashboard_admin?: boolean };
 
 const statuses = ['accepted', 'running', 'retry_wait', 'succeeded', 'failed', 'canceled', 'indeterminate'];
 const pageSize = 8;
 const displayedStatus = `CASE WHEN o.terminal_at IS NOT NULL THEN o.status WHEN o.next_attempt_at IS NOT NULL THEN 'retry_wait'
   WHEN o.provider_started_at IS NOT NULL OR o.routing_started_at IS NOT NULL THEN 'running' ELSE 'accepted' END`;
 
-async function overview(client: PoolClient, owner: Identity, live: boolean, request: Request) {
+async function overview(client: PoolClient, owner: DashboardIdentity, live: boolean, request: Request) {
   const { days = '7', model, status, page = '1' } = request.query;
   if (typeof days !== 'string' || !['7', '14', '30'].includes(days) ||
       typeof page !== 'string' || !/^\d{1,3}$/.test(page) || +page < 1 ||
@@ -98,7 +111,7 @@ async function overview(client: PoolClient, owner: Identity, live: boolean, requ
   `, [...scope, +days, model ?? null, status ?? null, pageSize + 1, (+page - 1) * pageSize]);
 
   return {
-    profile, today, activity, operations: operations.slice(0, pageSize), has_more: operations.length > pageSize,
+    profile: { ...profile, dashboard_admin: owner.dashboard_admin === true }, today, activity, operations: operations.slice(0, pageSize), has_more: operations.length > pageSize,
     limits: { requests: principalLimits.daily, tokens: principalLimits.tokens, active: principalLimits.concurrency },
     models: availableModels(live).map(({ model, provider, contextTokens, capabilities }) => ({ model, provider, context_tokens: contextTokens, capabilities })),
   };
@@ -129,27 +142,39 @@ export function dashboardRouter(pool: Pool | undefined, live: boolean, settings:
     supabase: settings.supabase ? { url: settings.supabase.url, publishable_key: settings.supabase.publishableKey } : null,
   }));
 
-  async function read(request: Request, query: (client: PoolClient, owner: Identity) => Promise<unknown>) {
+  async function read(
+    request: Request,
+    query: (client: PoolClient, owner: DashboardIdentity) => Promise<unknown>,
+    admin = false,
+  ) {
     if (!pool) throw new ApiError(503, 'unavailable', 'The dashboard database is temporarily unavailable.', true);
     const authorization = request.get('Authorization');
     const local = settings.localKeys && authorization?.startsWith('Bearer prism_');
-    let subject: string | undefined;
+    let session: Awaited<ReturnType<typeof verifySession>> | undefined;
     if (!local) {
       if (!settings.supabase || !authorization || !/^Bearer [\w-]+\.[\w-]+\.[\w-]+$/.test(authorization) || authorization.length > 8192) {
         throw new ApiError(401, 'unauthorized', 'Sign in to view the dashboard.');
       }
-      subject = await verifySession(settings.supabase, authorization);
+      session = await verifySession(settings.supabase, authorization);
     }
     const outcome = await transaction(pool, async (client) => {
-      const { rows: [linked] } = subject ? await client.query<Identity>(`
-        SELECT p.tenant_id, p.id AS principal_id FROM prism_dashboard_identities d
+      const { rows: [linked] } = session ? await client.query<DashboardIdentity>(`
+        SELECT p.tenant_id, p.id AS principal_id, p.dashboard_admin FROM prism_dashboard_identities d
         JOIN prism_principals p ON (p.tenant_id, p.id) = (d.tenant_id, d.principal_id)
         JOIN prism_tenants t ON t.id = p.tenant_id
         WHERE d.subject = $1 AND p.kind = 'user' AND p.disabled_at IS NULL AND t.disabled_at IS NULL
         FOR SHARE OF p, t
-      `, [subject]) : { rows: [] };
+      `, [session.subject]) : { rows: [] };
       const owner = local ? await authenticate(client, authorization, ['read', 'usage']) : linked;
       if (!owner) throw new ApiError(403, 'dashboard_membership_required', 'This account has no Prism dashboard access.');
+      if (admin) {
+        if (!linked?.dashboard_admin) {
+          throw new ApiError(403, 'tenant_admin_required', 'This view is available to tenant administrators.');
+        }
+        if (!session?.mfa) {
+          throw new ApiError(403, 'mfa_required', 'Verify an authenticator to open the tenant dashboard.');
+        }
+      }
       const limit = await checkRecovery(client, owner, 'dashboard');
       return limit ?? await query(client, owner);
     });
@@ -159,6 +184,9 @@ export function dashboardRouter(pool: Pool | undefined, live: boolean, settings:
 
   router.get('/overview', async (request, response) => {
     response.json(await read(request, (client, owner) => overview(client, owner, live, request)));
+  });
+  router.get('/admin/overview', async (request, response) => {
+    response.json(await read(request, (client, owner) => tenantOverview(client, owner, request), true));
   });
   router.get('/operations/:operation_id', async (request, response) => {
     response.json(await read(request, (client, owner) => operationDetail(client, owner, request.params.operation_id)));
